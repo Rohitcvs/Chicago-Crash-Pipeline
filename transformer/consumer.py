@@ -1,10 +1,12 @@
+import io
 import json
+from datetime import datetime
 
 import boto3
+import pandas as pd
 import pika
 from botocore.config import Config
 
-# Connect to RustFS (S3-compatible storage)
 s3 = boto3.client(
     "s3",
     endpoint_url="http://localhost:9000",
@@ -18,16 +20,61 @@ s3 = boto3.client(
     ),
 )
 
+KEEP_COLUMNS = [
+    "crash_record_id", "crash_date", "posted_speed_limit",
+    "traffic_control_device", "weather_condition", "lighting_condition",
+    "first_crash_type", "trafficway_type", "roadway_surface_cond",
+    "road_defect", "crash_type", "damage", "prim_contributory_cause",
+    "num_units", "most_severe_injury", "injuries_total", "injuries_fatal",
+    "crash_hour", "crash_day_of_week", "crash_month", "latitude", "longitude",
+]
+
+NUMERIC_COLUMNS = [
+    "posted_speed_limit", "num_units", "injuries_total", "injuries_fatal",
+    "crash_hour", "crash_day_of_week", "crash_month", "latitude", "longitude",
+]
+
+def clean(records):
+    df = pd.DataFrame(records)
+    before = len(df)
+
+    # Keep only the useful columns (missing ones become empty)
+    df = df.reindex(columns=KEEP_COLUMNS)
+
+    # Fix types: text -> datetime and numbers
+    df["crash_date"] = pd.to_datetime(df["crash_date"], errors="coerce")
+    for col in NUMERIC_COLUMNS:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    # Drop unusable rows and duplicates
+    df = df.dropna(subset=["crash_record_id", "crash_date"])
+    df = df.drop_duplicates(subset="crash_record_id")
+
+    # Latitude/longitude of 0 means "missing" in this dataset
+    df.loc[(df["latitude"] == 0) | (df["longitude"] == 0), ["latitude", "longitude"]] = None
+
+    print(f"Cleaned: {before} rows in -> {len(df)} rows out")
+    return df
+
 def handle_message(ch, method, properties, body):
     msg = json.loads(body)
-    print(f"New file: {msg['bucket']}/{msg['key']}")
+    print(f"\nNew file: {msg['bucket']}/{msg['key']}")
 
-    # Download the raw file from bronze
+    # 1. Read raw JSON from bronze
     obj = s3.get_object(Bucket=msg["bucket"], Key=msg["key"])
     records = json.loads(obj["Body"].read())
-    print(f"Read {len(records)} records")
 
-    # Tell RabbitMQ the message was handled, so it's removed from the queue
+    # 2. Clean it
+    df = clean(records)
+
+    # 3. Write Parquet to silver
+    buffer = io.BytesIO()
+    df.to_parquet(buffer, index=False)
+    now = datetime.now()
+    silver_key = f"crashes/{now:%Y-%m-%d}/clean_{now:%H%M%S}.parquet"
+    s3.put_object(Bucket="silver", Key=silver_key, Body=buffer.getvalue())
+    print(f"Saved to silver/{silver_key}")
+
     ch.basic_ack(delivery_tag=method.delivery_tag)
 
 
