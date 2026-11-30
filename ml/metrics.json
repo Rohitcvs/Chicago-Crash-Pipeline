@@ -1,0 +1,73 @@
+{
+  "best_model": "Gradient boosting",
+  "results": {
+    "Logistic regression": {
+      "roc_auc": 0.815,
+      "avg_precision": 0.576
+    },
+    "Gradient boosting": {
+      "roc_auc": 0.817,
+      "avg_precision": 0.584
+    }
+  },
+  "train_rows": 80000,
+  "test_rows": 20000,
+  "importance": [
+    {
+      "feature": "first_crash_type",
+      "importance": 0.2169
+    },
+    {
+      "feature": "num_units",
+      "importance": 0.0193
+    },
+    {
+      "feature": "prim_contributory_cause",
+      "importance": 0.0133
+    },
+    {
+      "feature": "trafficway_type",
+      "importance": 0.0106
+    },
+    {
+      "feature": "roadway_surface_cond",
+      "importance": 0.0036
+    },
+    {
+      "feature": "lighting_condition",
+      "importance": 0.0023
+    },
+    {
+      "feature": "posted_speed_limit",
+      "importance": 0.0022
+    },
+    {
+      "feature": "traffic_control_device",
+      "importance": 0.0012
+    },
+    {
+      "feature": "weather_condition",
+      "importance": 0.0012
+    },
+    {
+      "feature": "crash_hour",
+      "importance": 0.0001
+    },
+    {
+      "feature": "crash_month",
+      "importance": 0.0
+    },
+    {
+      "feature": "is_weekend",
+      "importance": -0.0
+    },
+    {
+      "feature": "is_night",
+      "importance": -0.0001
+    },
+    {
+      "feature": "crash_day_of_week",
+      "importance": -0.0001
+    }
+  ]
+}
