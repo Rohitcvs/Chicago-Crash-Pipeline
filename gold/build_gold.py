@@ -1,15 +1,19 @@
+import os
+
 import duckdb
+
+S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
 con = duckdb.connect()
 
 # Let DuckDB read/write RustFS like S3
 con.execute("INSTALL httpfs; LOAD httpfs;")
-con.execute("""
+con.execute(f"""
     CREATE SECRET rustfs (
         TYPE s3,
         KEY_ID 'rustfsadmin',
         SECRET 'rustfsadmin',
-        ENDPOINT 'localhost:9000',
+        ENDPOINT '{S3_HOST}',
         URL_STYLE 'path',
         USE_SSL false,
         REGION 'us-east-1'

@@ -1,4 +1,5 @@
 import json
+import os
 
 import duckdb
 import joblib
@@ -12,13 +13,15 @@ from sklearn.metrics import average_precision_score, classification_report, roc_
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
+
 # 1. Load the Gold feature table from RustFS
 con = duckdb.connect()
 con.execute("INSTALL httpfs; LOAD httpfs;")
-con.execute("""
+con.execute(f"""
     CREATE SECRET rustfs (
         TYPE s3, KEY_ID 'rustfsadmin', SECRET 'rustfsadmin',
-        ENDPOINT 'localhost:9000', URL_STYLE 'path',
+        ENDPOINT '{S3_HOST}', URL_STYLE 'path',
         USE_SSL false, REGION 'us-east-1'
     );
 """)

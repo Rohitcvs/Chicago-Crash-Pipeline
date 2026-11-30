@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from datetime import datetime
 
 import boto3
@@ -9,7 +10,7 @@ from botocore.config import Config
 
 s3 = boto3.client(
     "s3",
-    endpoint_url="http://localhost:9000",
+    endpoint_url=os.getenv("S3_ENDPOINT", "http://localhost:9000"),
     aws_access_key_id="rustfsadmin",
     aws_secret_access_key="rustfsadmin",
     region_name="us-east-1",
@@ -78,7 +79,7 @@ def handle_message(ch, method, properties, body):
     ch.basic_ack(delivery_tag=method.delivery_tag)
 
 
-connection = pika.BlockingConnection(pika.ConnectionParameters("localhost"))
+connection = pika.BlockingConnection(pika.ConnectionParameters(os.getenv("RABBITMQ_HOST", "localhost")))
 channel = connection.channel()
 channel.queue_declare(queue="bronze_files", durable=True)
 channel.basic_consume(queue="bronze_files", on_message_callback=handle_message)

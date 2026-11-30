@@ -81,6 +81,14 @@ func fetchPage(offset, page int) ([]byte, int, error) {
 	return nil, 0, fmt.Errorf("gave up after %d attempts: %w", maxRetries, lastErr)
 }
 
+// getenv returns the value of an environment variable, or fallback if unset/empty.
+func getenv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
 func main() {
 	startPage := flag.Int("start", 1, "page number to start from")
 	flag.Parse()
@@ -93,7 +101,7 @@ func main() {
 
 	// Connect to RustFS once
 	store := s3.New(s3.Options{
-		BaseEndpoint:               aws.String("http://localhost:9000"),
+		BaseEndpoint:               aws.String(getenv("S3_ENDPOINT", "http://localhost:9000")),
 		Region:                     "us-east-1",
 		Credentials:                credentials.NewStaticCredentialsProvider("rustfsadmin", "rustfsadmin", ""),
 		UsePathStyle:               true,
@@ -102,7 +110,7 @@ func main() {
 	})
 
 	// Connect to RabbitMQ once
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
+	conn, err := amqp.Dial(getenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/"))
 	if err != nil {
 		fmt.Println("Could not connect to RabbitMQ:", err)
 		return

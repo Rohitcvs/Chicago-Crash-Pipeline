@@ -1,10 +1,13 @@
 import json
+import os
 
 import duckdb
 import joblib
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+
+S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
 st.set_page_config(page_title="Injury Model", layout="wide")
 
@@ -25,10 +28,10 @@ def load_options():
     """Most common values for each dropdown, from the Gold feature table."""
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute("""
+    con.execute(f"""
         CREATE SECRET rustfs (
             TYPE s3, KEY_ID 'rustfsadmin', SECRET 'rustfsadmin',
-            ENDPOINT 'localhost:9000', URL_STYLE 'path',
+            ENDPOINT '{S3_HOST}', URL_STYLE 'path',
             USE_SSL false, REGION 'us-east-1'
         );
     """)
