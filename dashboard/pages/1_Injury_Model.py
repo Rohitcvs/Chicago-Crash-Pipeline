@@ -1,0 +1,136 @@
+import json
+
+import duckdb
+import joblib
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+st.set_page_config(page_title="Injury Model", layout="wide")
+
+
+@st.cache_resource
+def load_model():
+    return joblib.load("ml/injury_model.joblib")
+
+
+@st.cache_data
+def load_metrics():
+    with open("ml/metrics.json") as f:
+        return json.load(f)
+
+
+@st.cache_data
+def load_options():
+    """Most common values for each dropdown, from the Gold feature table."""
+    con = duckdb.connect()
+    con.execute("INSTALL httpfs; LOAD httpfs;")
+    con.execute("""
+        CREATE SECRET rustfs (
+            TYPE s3, KEY_ID 'rustfsadmin', SECRET 'rustfsadmin',
+            ENDPOINT 'localhost:9000', URL_STYLE 'path',
+            USE_SSL false, REGION 'us-east-1'
+        );
+    """)
+    df = con.execute("SELECT * FROM read_parquet('s3://gold/crash_features.parquet')").df()
+    options = {}
+    for col in CATEGORICAL:
+        options[col] = df[col].fillna("MISSING").value_counts().head(15).index.tolist()
+    return options
+
+
+CATEGORICAL = ["weather_condition", "lighting_condition", "roadway_surface_cond",
+               "traffic_control_device", "first_crash_type", "trafficway_type",
+               "prim_contributory_cause"]
+DAYS = {"Sunday": 1, "Monday": 2, "Tuesday": 3, "Wednesday": 4,
+        "Thursday": 5, "Friday": 6, "Saturday": 7}
+
+model = load_model()
+metrics = load_metrics()
+options = load_options()
+
+st.title("Injury prediction model")
+st.caption(
+    f"Predicts whether a crash involves an injury. Trained on {metrics['train_rows']:,} older crashes, "
+    f"tested on the {metrics['test_rows']:,} most recent ones."
+)
+
+# Model scores
+best = metrics["best_model"]
+c1, c2, c3 = st.columns(3)
+c1.metric("Best model", best)
+c2.metric("ROC AUC", f"{metrics['results'][best]['roc_auc']:.3f}")
+c3.metric("Average precision", f"{metrics['results'][best]['avg_precision']:.3f}",
+          help="Random guessing would score about 0.17")
+
+left, right = st.columns(2)
+
+with left:
+    st.subheader("Model comparison")
+    comparison = pd.DataFrame(metrics["results"]).T.reset_index(names="model")
+    st.dataframe(comparison, hide_index=True, width="stretch")
+
+with right:
+    st.subheader("What drives injury risk")
+    imp = pd.DataFrame(metrics["importance"]).head(8).sort_values("importance")
+    st.plotly_chart(
+        px.bar(imp, x="importance", y="feature", orientation="h",
+               labels={"importance": "Drop in ROC AUC when shuffled"}),
+        width="stretch",
+    )
+
+st.divider()
+
+# Predictor
+st.subheader("Try it: predict injury risk")
+
+with st.form("predict"):
+    a, b, c = st.columns(3)
+    with a:
+        first_crash_type = st.selectbox("Crash type", options["first_crash_type"])
+        prim_cause = st.selectbox("Primary cause", options["prim_contributory_cause"])
+        num_units = st.number_input("Vehicles / units involved", 1, 10, 2)
+    with b:
+        weather = st.selectbox("Weather", options["weather_condition"])
+        lighting = st.selectbox("Lighting", options["lighting_condition"])
+        surface = st.selectbox("Road surface", options["roadway_surface_cond"])
+    with c:
+        trafficway = st.selectbox("Road type", options["trafficway_type"])
+        control = st.selectbox("Traffic control", options["traffic_control_device"])
+        speed = st.slider("Posted speed limit (mph)", 5, 70, 30, step=5)
+
+    d, e, f = st.columns(3)
+    hour = d.slider("Hour of day", 0, 23, 17)
+    day_name = e.selectbox("Day of week", list(DAYS))
+    month = f.slider("Month", 1, 12, 6)
+
+    submitted = st.form_submit_button("Predict")
+
+if submitted:
+    day = DAYS[day_name]
+    row = pd.DataFrame([{
+        "crash_hour": hour,
+        "crash_day_of_week": day,
+        "crash_month": month,
+        "is_weekend": int(day in (1, 7)),
+        "is_night": int(hour >= 22 or hour <= 4),
+        "posted_speed_limit": speed,
+        "num_units": num_units,
+        "weather_condition": weather,
+        "lighting_condition": lighting,
+        "roadway_surface_cond": surface,
+        "traffic_control_device": control,
+        "first_crash_type": first_crash_type,
+        "trafficway_type": trafficway,
+        "prim_contributory_cause": prim_cause,
+    }])
+    risk = model.predict_proba(row)[0, 1]
+
+    st.metric("Predicted injury risk", f"{risk:.0%}")
+    st.progress(float(risk))
+    if risk >= 0.5:
+        st.warning("Higher than typical. The model would flag this crash as likely to involve an injury.")
+    else:
+        st.success("Lower risk. The model would not flag this crash.")
+    st.caption("Risk scores come from a class-balanced model, so they run higher than the real 17% base rate. "
+               "Use them to compare scenarios rather than as exact probabilities.")
