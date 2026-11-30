@@ -15,59 +15,59 @@
   "importance": [
     {
       "feature": "first_crash_type",
-      "importance": 0.2169
+      "importance": 0.2154
     },
     {
       "feature": "num_units",
-      "importance": 0.0193
+      "importance": 0.0194
     },
     {
       "feature": "prim_contributory_cause",
-      "importance": 0.0133
+      "importance": 0.0145
     },
     {
       "feature": "trafficway_type",
-      "importance": 0.0106
-    },
-    {
-      "feature": "roadway_surface_cond",
-      "importance": 0.0036
+      "importance": 0.0102
     },
     {
       "feature": "lighting_condition",
-      "importance": 0.0023
+      "importance": 0.0027
     },
     {
       "feature": "posted_speed_limit",
       "importance": 0.0022
     },
     {
-      "feature": "traffic_control_device",
-      "importance": 0.0012
+      "feature": "roadway_surface_cond",
+      "importance": 0.0022
     },
     {
       "feature": "weather_condition",
-      "importance": 0.0012
+      "importance": 0.0017
+    },
+    {
+      "feature": "traffic_control_device",
+      "importance": 0.0005
     },
     {
       "feature": "crash_hour",
-      "importance": 0.0001
+      "importance": 0.0002
     },
     {
       "feature": "crash_month",
       "importance": 0.0
     },
     {
-      "feature": "is_weekend",
-      "importance": -0.0
-    },
-    {
       "feature": "is_night",
       "importance": -0.0001
     },
     {
+      "feature": "is_weekend",
+      "importance": -0.0004
+    },
+    {
       "feature": "crash_day_of_week",
-      "importance": -0.0001
+      "importance": -0.0004
     }
   ]
 }
