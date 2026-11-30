@@ -1,3 +1,12 @@
+x-python: &python
+  build:
+    context: .
+    dockerfile: Dockerfile.python
+  image: crash-python
+  environment:
+    S3_ENDPOINT: http://rustfs:9000
+    RABBITMQ_HOST: rabbitmq
+
 services:
   rustfs:
     image: rustfs/rustfs:latest
@@ -25,6 +34,90 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # One-shot: wait for RustFS, then make sure the buckets exist
+  create-buckets:
+    image: amazon/aws-cli
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until aws --endpoint-url http://rustfs:9000 s3 ls > /dev/null 2>&1; do
+          echo "Waiting for RustFS..."
+          sleep 2
+        done
+        for b in bronze silver gold; do
+          if aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket "$$b" > /dev/null 2>&1; then
+            echo "Bucket $$b already exists"
+          else
+            aws --endpoint-url http://rustfs:9000 s3 mb "s3://$$b" || exit 1
+          fi
+        done
+    environment:
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_DEFAULT_REGION: us-east-1
+    depends_on:
+      - rustfs
+
+  transformer:
+    <<: *python
+    command: python transformer/consumer.py
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      create-buckets:
+        condition: service_completed_successfully
+
+  dashboard:
+    <<: *python
+    command: streamlit run dashboard/Overview.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./ml:/app/ml:ro
+    restart: unless-stopped
+    depends_on:
+      create-buckets:
+        condition: service_completed_successfully
+
+  # Batch jobs: run with `docker compose run --rm <name>`
+  extractor:
+    build: ./extractor
+    image: crash-extractor
+    profiles: ["jobs"]
+    environment:
+      S3_ENDPOINT: http://rustfs:9000
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      SOCRATA_APP_TOKEN: ${SOCRATA_APP_TOKEN:-}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      create-buckets:
+        condition: service_completed_successfully
+
+  gold:
+    <<: *python
+    profiles: ["jobs"]
+    command: python gold/build_gold.py
+    depends_on:
+      create-buckets:
+        condition: service_completed_successfully
+
+  trainer:
+    <<: *python
+    profiles: ["jobs"]
+    command: python ml/train.py
+    volumes:
+      - ./ml:/app/ml
+    depends_on:
+      create-buckets:
+        condition: service_completed_successfully
 
 volumes:
   rustfs_data:
