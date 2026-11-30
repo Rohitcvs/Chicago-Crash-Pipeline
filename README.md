@@ -48,8 +48,8 @@ flowchart LR
 **Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/).
 
 ```bash
-git clone <repo-url>
-cd chicago-crash-pipeline
+git clone https://github.com/Rohitcvs/Chicago-Crash-Pipeline.git
+cd Chicago-Crash-Pipeline
 ```
 
 Optional: get a free [Socrata app token](https://dev.socrata.com/docs/app-tokens) for higher API rate limits, and put it in a `.env` file. The `.env` file is git-ignored.
@@ -127,7 +127,7 @@ From the Gold tables (100,000 crashes, January to November 2026):
 ## Project structure
 
 ```
-chicago-crash-pipeline/
+Chicago-Crash-Pipeline/
 ├── docker-compose.yml        # full stack: storage, queue, services, batch jobs
 ├── Dockerfile.python         # shared image for transformer, gold, trainer, dashboard
 ├── requirements.txt          # pinned Python dependencies
