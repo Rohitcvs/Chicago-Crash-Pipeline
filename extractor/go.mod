@@ -15,4 +15,5 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.14 // indirect
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.0 // indirect
 	github.com/aws/smithy-go v1.28.11 // indirect
+	github.com/rabbitmq/amqp091-go v1.17.0 // indirect
 )

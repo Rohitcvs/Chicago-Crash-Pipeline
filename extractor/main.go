@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 const apiURL = "https://data.cityofchicago.org/resource/85ca-t3if.json?$limit=1000&$order=crash_date%20DESC"
@@ -62,6 +63,52 @@ func main() {
 		fmt.Println("Upload failed:", err)
 		return
 	}
-
 	fmt.Printf("Saved to bronze/%s\n", key)
+
+	// 4. Connect to RabbitMQ and make sure the queue exists
+	conn, err := amqp.Dial("amqp://guest:guest@localhost:5672/")
+	if err != nil {
+		fmt.Println("Could not connect to RabbitMQ:", err)
+		return
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		fmt.Println("Could not open channel:", err)
+		return
+	}
+	defer ch.Close()
+
+	queue, err := ch.QueueDeclare(
+		"bronze_files", // queue name
+		true,           // durable: survives a RabbitMQ restart
+		false,          // don't auto-delete
+		false,          // not exclusive
+		false,          // wait for confirmation
+		nil,
+	)
+	if err != nil {
+		fmt.Println("Could not create queue:", err)
+		return
+	}
+
+	// 5. Publish a message describing the new file
+	msg, _ := json.Marshal(map[string]any{
+		"bucket":       "bronze",
+		"key":          key,
+		"record_count": len(records),
+		"created_at":   now.Format(time.RFC3339),
+	})
+
+	err = ch.PublishWithContext(context.TODO(), "", queue.Name, false, false, amqp.Publishing{
+		ContentType:  "application/json",
+		DeliveryMode: amqp.Persistent,
+		Body:         msg,
+	})
+	if err != nil {
+		fmt.Println("Could not publish message:", err)
+		return
+	}
+	fmt.Println("Published message to queue:", queue.Name)
 }
