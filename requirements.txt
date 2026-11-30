@@ -1,0 +1,9 @@
+pika
+boto3
+pandas
+pyarrow
+duckdb
+scikit-learn
+joblib
+streamlit
+plotly
