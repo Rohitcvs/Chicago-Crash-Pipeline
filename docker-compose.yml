@@ -1,3 +1,6 @@
+# Pinned so the network (chicago-crash-pipeline_default) and volume names don't depend on the folder name
+name: chicago-crash-pipeline
+
 x-python: &python
   build:
     context: .
@@ -114,6 +117,33 @@ services:
     volumes:
       - ./ml:/app/ml  # so ml/metrics.json lands in the repo; the model itself goes to s3://models
     depends_on:
+      create-buckets:
+        condition: service_completed_successfully
+
+  # Orchestrator: docker compose --profile airflow up -d airflow
+  # `airflow standalone` runs the scheduler, API server, DAG processor and triggerer in one
+  # container with SQLite. Fine for local dev; production would run them as separate services
+  # backed by Postgres.
+  airflow:
+    build: ./airflow
+    image: crash-airflow
+    profiles: ["airflow"]
+    command: standalone
+    ports:
+      - "8080:8080"
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"  # nothing runs until you unpause it
+      SOCRATA_APP_TOKEN: ${SOCRATA_APP_TOKEN:-}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      # Lets DockerOperator start sibling containers. The socket is root:root 660 and the
+      # airflow user's primary group is 0 (root), so no extra permissions are needed.
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
       create-buckets:
         condition: service_completed_successfully
 
