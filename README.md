@@ -15,13 +15,15 @@ flowchart LR
     SI --> DK[DuckDB]
     DK --> GO[(Gold tables)]
     GO --> DB[Streamlit dashboard]
-    GO --> ML[ML training]
-    ML -->|model + metrics| MO[(Models bucket)]
+    GO --> QC{Quality checks}
+    QC -->|pass| ML[ML training]
+    ML -->|gate passed| MO[(Models bucket)]
     MO --> DB
     AF{{Airflow DAG<br/>daily}} -.->|1. extract| EX
     AF -.->|2. wait for queue| Q
     AF -.->|3. build Gold| DK
-    AF -.->|4. train| ML
+    AF -.->|4. check Gold| QC
+    AF -.->|5. train| ML
 ```
 
 Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches.
@@ -31,7 +33,7 @@ Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches
   - **`-mode incremental` (default):** only records created or amended since the last run, tracked by a watermark.
 
   Each raw page is saved to the `bronze` bucket, and a persistent message with its key is published to the `bronze_files` queue.
-- **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, drops rows without an ID or date, removes duplicates, and treats 0/0 coordinates as missing. It also keeps the source's last-updated time as `source_updated_at`. The result is written as Parquet to `silver`.
+- **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, removes duplicates, and treats 0/0 coordinates as missing. Rows that fail validation (missing ID or date, non-numeric values, impossible values) are moved to a quarantine area with a reason instead of being dropped. It also keeps the source's last-updated time as `source_updated_at`. The result is written as Parquet to `silver`.
 - **Gold (DuckDB):** reads all Silver Parquet directly over S3, keeps the most recently updated version of each `crash_record_id`, and writes three tables to `gold`:
   - `crash_features`: one row per crash with engineered features (`is_weekend`, `is_night`, `has_injury`)
   - `daily_summary`: crashes, injuries and fatalities per day
@@ -79,6 +81,7 @@ Run the pipeline:
 docker compose up -d --build        # storage, queue, buckets, transformer, dashboard
 docker compose run --rm extractor -mode full   # initial backfill: newest 100K crashes into Bronze
 docker compose run --rm gold                   # build the Gold tables
+docker compose run --rm check-gold             # run the data quality checks on Gold
 docker compose run --rm trainer                # train, save a version, promote it if it passes the gate
 ```
 
@@ -107,12 +110,13 @@ These are default local development credentials only. Do not use them in a deplo
 The `chicago_crash_pipeline` DAG runs the batch jobs daily in order:
 
 ```
-extract >> wait_for_transformer >> build_gold >> train_model
+extract >> wait_for_transformer >> build_gold >> check_gold >> train_model
 ```
 
 - **`extract`** runs in incremental mode, so a daily run only fetches that day's new and amended records.
 - **`wait_for_transformer`** is a sensor. It polls the RabbitMQ management API every 30 seconds (for up to 30 minutes) and continues once `bronze_files` has no waiting or in-progress messages.
-- **Retries:** every task retries twice, 5 minutes apart.
+- **`check_gold`** runs the data quality checks. A failure stops the run before the model is retrained.
+- **Retries:** every task retries twice, 5 minutes apart, except `check_gold`: a failed data check is deterministic, so it fails immediately.
 - **One run at a time:** only one run is active, and missed days are not backfilled.
 
 Start Airflow (after `docker compose up -d --build`):
@@ -136,6 +140,55 @@ docker compose exec airflow airflow tasks test chicago_crash_pipeline build_gold
 ```
 
 This uses `airflow standalone` (all Airflow components in one container with SQLite), which is meant for local development. Production would run the scheduler, API server and DAG processor as separate services backed by Postgres.
+
+## Data quality and testing
+
+### Quality checks on Gold
+
+`quality/check_gold.py` audits `crash_features` after every Gold build and prints a pass/fail table:
+
+| Check | Rule |
+|---|---|
+| `row_count` | More than 0 rows, and no more than 5% fewer than the last run that passed |
+| `crash_id_unique_not_null` | `crash_record_id` is unique and never null |
+| `has_injury_binary` | `has_injury` is only 0 or 1 |
+| `time_parts_in_range` | Hour 0–23, day of week 1–7, month 1–12 |
+| `coordinates_in_chicago` | Latitude and longitude are both null, or both inside a Chicago bounding box |
+| `speed_limit_in_range` | `posted_speed_limit` is null or 0–99 |
+| `freshness` | The newest crash is at most 7 days old |
+
+If any check fails, the script exits with code 1, so the Airflow task fails and the model is not retrained on bad data. The row count of the last passing run is stored in `s3://gold/_state/`. It is updated only when every check passes, so one bad run can't lower the baseline for the next.
+
+### Quarantine
+
+The transformer doesn't silently drop invalid rows. Rows with a missing ID, date or time field, a non-numeric value in a number column, or an impossible value (for example hour 25, a negative injury count or coordinates outside Chicago) go to `s3://silver/_quarantine/`. They keep their original raw values plus a `reason` column such as `crash_hour out of range; posted_speed_limit is not a number`. The count is logged for every file. Gold never reads the quarantine area.
+
+### Tests
+
+The tests need no Docker, network or API access. The pipeline logic lives in small pure functions, and the code that talks to S3 and RabbitMQ only runs from each script's `main()`.
+
+| Suite | Covers |
+|---|---|
+| `tests/test_transformer.py` | Type conversion, dedupe, 0/0 coordinates, quarantine reasons |
+| `tests/test_gold_dedupe.py` | Newest `source_updated_at` wins, legacy files without the column, one row per crash (on local Parquet files with an in-memory DuckDB) |
+| `tests/test_quality_checks.py` | A passing and a failing fixture for every quality check |
+| `tests/test_model_registry.py` | Validation gate (promote, reject, no current model, exact-threshold boundary) and version retention |
+| `extractor/main_test.go` | API query building for both modes, watermark minus lookback, `-since` parsing, `getenv` fallback |
+
+Run them locally:
+
+```bash
+pytest                              # from the project root (config in pyproject.toml)
+cd extractor && go test ./...
+ruff check .                        # lint
+```
+
+### CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request, with three jobs in parallel:
+- **Python:** ruff and pytest.
+- **Go:** `go vet` and `go test`.
+- **Docker:** builds both images and validates `docker-compose.yml` with all profiles.
 
 ## Results (100K snapshot, Nov 2026)
 
@@ -203,16 +256,23 @@ Chicago-Crash-Pipeline/
 ├── docker-compose.yml        # full stack: storage, queue, services, batch jobs
 ├── Dockerfile.python         # shared image for transformer, gold, trainer, dashboard
 ├── requirements.txt          # pinned Python dependencies
+├── pyproject.toml            # pytest and ruff config
+├── .github/workflows/ci.yml  # CI: lint, tests, image builds
 ├── extractor/
 │   ├── main.go               # API -> Bronze + RabbitMQ
+│   ├── main_test.go          # Go unit tests
 │   └── Dockerfile            # multi-stage build
 ├── transformer/
-│   └── consumer.py           # RabbitMQ consumer: Bronze -> Silver
+│   └── consumer.py           # RabbitMQ consumer: Bronze -> Silver (+ quarantine)
 ├── gold/
 │   └── build_gold.py         # DuckDB: Silver -> Gold tables
+├── quality/
+│   └── check_gold.py         # data quality checks on Gold
 ├── ml/
 │   ├── train.py              # training, evaluation, versioning and validation gate
+│   ├── model_registry.py     # gate and retention rules (pure functions)
 │   └── metrics.json          # results snapshot (100K backfill, Nov 2026)
+├── tests/                    # pytest suites
 ├── dashboard/
 │   ├── Overview.py
 │   └── pages/
@@ -228,4 +288,4 @@ Chicago-Crash-Pipeline/
 
 - **More data:** join the related People and Vehicles datasets for richer features (age, safety equipment, vehicle type).
 - **Bronze replay:** add a script that re-publishes Bronze keys to rebuild Silver.
-- **Quality:** add unit tests for the cleaning and feature logic, data quality checks, and CI with GitHub Actions.
+- **Full write-audit-publish:** build Gold into a staging location and publish it only after the checks pass. Today the checks stop model training, but the dashboard reads Gold as soon as it's written.
