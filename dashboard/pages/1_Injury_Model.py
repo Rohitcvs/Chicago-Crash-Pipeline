@@ -1,26 +1,54 @@
 import json
 import os
+import tempfile
 
+import boto3
 import duckdb
 import joblib
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
 st.set_page_config(page_title="Injury Model", layout="wide")
 
 
+MODEL_BUCKET = "models"
+MODEL_PREFIX = "injury_model"
+
+
 @st.cache_resource
+def get_s3():
+    return boto3.client(
+        "s3",
+        endpoint_url=os.getenv("S3_ENDPOINT", "http://localhost:9000"),
+        aws_access_key_id="rustfsadmin",
+        aws_secret_access_key="rustfsadmin",
+        region_name="us-east-1",
+        config=Config(
+            s3={"addressing_style": "path"},
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        ),
+    )
+
+
+# ttl: re-download hourly so a scheduled retrain shows up without restarting the app
+@st.cache_resource(ttl=3600)
 def load_model():
-    return joblib.load("ml/injury_model.joblib")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "injury_model.joblib")
+        get_s3().download_file(MODEL_BUCKET, f"{MODEL_PREFIX}/injury_model.joblib", path)
+        return joblib.load(path)
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def load_metrics():
-    with open("ml/metrics.json") as f:
-        return json.load(f)
+    obj = get_s3().get_object(Bucket=MODEL_BUCKET, Key=f"{MODEL_PREFIX}/metrics.json")
+    return json.loads(obj["Body"].read())
 
 
 @st.cache_data
@@ -48,8 +76,19 @@ CATEGORICAL = ["weather_condition", "lighting_condition", "roadway_surface_cond"
 DAYS = {"Sunday": 1, "Monday": 2, "Tuesday": 3, "Wednesday": 4,
         "Thursday": 5, "Friday": 6, "Saturday": 7}
 
-model = load_model()
-metrics = load_metrics()
+try:
+    model = load_model()
+    metrics = load_metrics()
+except ClientError as e:
+    # Only "not found" means the trainer hasn't run; other errors (e.g. bad credentials) should surface
+    if e.response["Error"]["Code"] not in ("404", "NoSuchKey", "NoSuchBucket"):
+        raise
+    st.title("Injury prediction model")
+    st.info(
+        f"No trained model found in s3://{MODEL_BUCKET}/{MODEL_PREFIX}/. "
+        "Run the trainer first: `docker compose run --rm trainer`"
+    )
+    st.stop()
 options = load_options()
 
 st.title("Injury prediction model")

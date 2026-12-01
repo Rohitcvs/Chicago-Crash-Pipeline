@@ -1,9 +1,11 @@
 import json
 import os
 
+import boto3
 import duckdb
 import joblib
 import pandas as pd
+from botocore.config import Config
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
@@ -112,3 +114,20 @@ with open("ml/metrics.json", "w") as f:
         "importance": importance.round(4).to_dict(orient="records"),
     }, f, indent=2)
 print("\nSaved ml/injury_model.joblib and ml/metrics.json")
+
+# 7. Upload both to object storage so any container (dashboard, Airflow tasks) can load them
+s3 = boto3.client(
+    "s3",
+    endpoint_url=os.getenv("S3_ENDPOINT", "http://localhost:9000"),
+    aws_access_key_id="rustfsadmin",
+    aws_secret_access_key="rustfsadmin",
+    region_name="us-east-1",
+    config=Config(
+        s3={"addressing_style": "path"},
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+    ),
+)
+for name in ["injury_model.joblib", "metrics.json"]:
+    s3.upload_file(f"ml/{name}", "models", f"injury_model/{name}")
+print("Uploaded to s3://models/injury_model/")

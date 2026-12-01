@@ -50,7 +50,7 @@ services:
           echo "Waiting for RustFS..."
           sleep 2
         done
-        for b in bronze silver gold; do
+        for b in bronze silver gold models; do
           if aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket "$$b" > /dev/null 2>&1; then
             echo "Bucket $$b already exists"
           else
@@ -79,8 +79,6 @@ services:
     command: streamlit run dashboard/Overview.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
     ports:
       - "8501:8501"
-    volumes:
-      - ./ml:/app/ml:ro
     restart: unless-stopped
     depends_on:
       create-buckets:
@@ -114,7 +112,7 @@ services:
     profiles: ["jobs"]
     command: python ml/train.py
     volumes:
-      - ./ml:/app/ml
+      - ./ml:/app/ml  # so ml/metrics.json lands in the repo; the model itself goes to s3://models
     depends_on:
       create-buckets:
         condition: service_completed_successfully
