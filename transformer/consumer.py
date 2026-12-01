@@ -34,36 +34,85 @@ NUMERIC_COLUMNS = [
     "crash_hour", "crash_day_of_week", "crash_month", "latitude", "longitude",
 ]
 
+# Validation rules. A row that breaks any of them goes to quarantine instead of Silver.
+# crash_date is required too; it gets its own check because it also has to parse as a date
+REQUIRED_COLUMNS = ["crash_record_id", "crash_hour", "crash_day_of_week", "crash_month"]
+VALID_RANGES = {  # column: (min, max); None = no upper limit
+    "crash_hour": (0, 23),
+    "crash_day_of_week": (1, 7),
+    "crash_month": (1, 12),
+    "posted_speed_limit": (0, 99),
+    "num_units": (0, None),
+    "injuries_total": (0, None),
+    "injuries_fatal": (0, None),
+}
+CHICAGO_LAT = (41.6, 42.1)  # generous bounding box around the city limits
+CHICAGO_LON = (-88.0, -87.5)
+
+
 def clean(records):
-    df = pd.DataFrame(records)
-    before = len(df)
+    """Clean one page of raw records.
 
-    # Socrata's :updated_at says when the source record last changed. Gold uses it to keep the
-    # newest version of an amended crash. Bronze files fetched before the extractor requested
-    # system fields don't have it, so the column is simply null for them.
-    updated_at = df[":updated_at"] if ":updated_at" in df else None
+    Returns (clean, quarantined): clean rows for Silver, and rows that failed validation with
+    their original raw values (as text) plus a `reason` column listing every problem found.
+    """
+    raw = pd.DataFrame(records)
+    before = len(raw)
+    # Keep only the useful columns (missing ones become empty). Socrata's :updated_at says when
+    # the source record last changed; Gold uses it to keep the newest version of an amended crash.
+    # Bronze files fetched before the extractor requested system fields don't have it (null).
+    raw = raw.reindex(columns=[*KEEP_COLUMNS, ":updated_at"])
+    df = raw[KEEP_COLUMNS].copy()
+    df["source_updated_at"] = pd.to_datetime(raw[":updated_at"], utc=True, errors="coerce").astype(
+        "datetime64[us, UTC]"
+    )
 
-    # Keep only the useful columns (missing ones become empty)
-    df = df.reindex(columns=KEEP_COLUMNS)
-    if updated_at is not None:
-        df["source_updated_at"] = pd.to_datetime(updated_at, utc=True, errors="coerce").astype("datetime64[us, UTC]")
-    else:
-        df["source_updated_at"] = pd.Series(pd.NaT, index=df.index, dtype="datetime64[us, UTC]")
+    problems = {}  # reason -> boolean mask of rows with that problem
 
-    # Fix types: text -> datetime and numbers
+    # Fix types: text -> datetime and numbers, remembering values that couldn't be converted
     df["crash_date"] = pd.to_datetime(df["crash_date"], errors="coerce")
+    problems["missing or invalid crash_date"] = df["crash_date"].isna()
     for col in NUMERIC_COLUMNS:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+        parsed = pd.to_numeric(df[col], errors="coerce")
+        problems[f"{col} is not a number"] = df[col].notna() & parsed.isna()
+        df[col] = parsed
 
-    # Drop unusable rows and duplicates
-    df = df.dropna(subset=["crash_record_id", "crash_date"])
-    df = df.drop_duplicates(subset="crash_record_id")
+    for col in REQUIRED_COLUMNS:
+        problems[f"missing {col}"] = df[col].isna()
 
-    # Latitude/longitude of 0 means "missing" in this dataset
+    for col, (low, high) in VALID_RANGES.items():
+        too_low = df[col] < low
+        too_high = df[col] > high if high is not None else False
+        problems[f"{col} out of range"] = df[col].notna() & (too_low | too_high)
+
+    # Latitude/longitude of 0 means "missing" in this dataset: not an error, just unknown
     df.loc[(df["latitude"] == 0) | (df["longitude"] == 0), ["latitude", "longitude"]] = None
+    has_coords = df["latitude"].notna() | df["longitude"].notna()
+    in_chicago = df["latitude"].between(*CHICAGO_LAT) & df["longitude"].between(*CHICAGO_LON)
+    problems["coordinates outside Chicago"] = has_coords & ~in_chicago
 
-    print(f"Cleaned: {before} rows in -> {len(df)} rows out")
-    return df
+    # One reason string per row, e.g. "missing crash_record_id; crash_hour out of range"
+    reason = pd.Series("", index=df.index)
+    for text, mask in problems.items():
+        reason = reason.mask(mask, reason + text + "; ")
+    bad = reason != ""
+
+    quarantined = raw.loc[bad].astype("string").rename(columns={":updated_at": "source_updated_at"})
+    quarantined["reason"] = reason[bad].str.removesuffix("; ")
+
+    good = df.loc[~bad]
+    deduped = good.drop_duplicates(subset="crash_record_id")
+
+    print(f"Cleaned: {before} rows in -> {len(deduped)} rows out, {len(quarantined)} quarantined, "
+          f"{len(good) - len(deduped)} duplicates dropped")
+    return deduped.reset_index(drop=True), quarantined.reset_index(drop=True)
+
+
+def put_parquet(df, key):
+    buffer = io.BytesIO()
+    df.to_parquet(buffer, index=False)
+    s3.put_object(Bucket="silver", Key=key, Body=buffer.getvalue())
+
 
 def handle_message(ch, method, properties, body):
     msg = json.loads(body)
@@ -74,24 +123,33 @@ def handle_message(ch, method, properties, body):
     records = json.loads(obj["Body"].read())
 
     # 2. Clean it
-    df = clean(records)
+    df, quarantined = clean(records)
 
-    # 3. Write Parquet to silver
-    buffer = io.BytesIO()
-    df.to_parquet(buffer, index=False)
-    # Mirror the Bronze key (crashes/<date>/<time>_<mode>_pageNN.json -> .parquet). Names stay
-    # unique per page, and a redelivered message overwrites its own file instead of duplicating it.
+    # 3. Write Parquet to silver. Mirror the Bronze key (crashes/<date>/<time>_<mode>_pageNN.json ->
+    # .parquet), so names stay unique per page and a redelivered message overwrites its own file.
     silver_key = msg["key"].removesuffix(".json") + ".parquet"
-    s3.put_object(Bucket="silver", Key=silver_key, Body=buffer.getvalue())
+    put_parquet(df, silver_key)
     print(f"Saved to silver/{silver_key}")
+
+    # 4. Keep rejected rows for inspection instead of dropping them silently. They live outside
+    # silver/crashes/, so Gold never reads them.
+    if len(quarantined):
+        put_parquet(quarantined, f"_quarantine/{silver_key}")
+        counts = quarantined["reason"].value_counts().to_dict()
+        print(f"Quarantined {len(quarantined)} rows -> silver/_quarantine/{silver_key}: {counts}")
 
     ch.basic_ack(delivery_tag=method.delivery_tag)
 
 
-connection = pika.BlockingConnection(pika.ConnectionParameters(os.getenv("RABBITMQ_HOST", "localhost")))
-channel = connection.channel()
-channel.queue_declare(queue="bronze_files", durable=True)
-channel.basic_consume(queue="bronze_files", on_message_callback=handle_message)
+def main():
+    connection = pika.BlockingConnection(pika.ConnectionParameters(os.getenv("RABBITMQ_HOST", "localhost")))
+    channel = connection.channel()
+    channel.queue_declare(queue="bronze_files", durable=True)
+    channel.basic_consume(queue="bronze_files", on_message_callback=handle_message)
 
-print("Waiting for messages... (Ctrl + C to stop)")
-channel.start_consuming()
+    print("Waiting for messages... (Ctrl + C to stop)")
+    channel.start_consuming()
+
+
+if __name__ == "__main__":
+    main()
