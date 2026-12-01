@@ -1,7 +1,6 @@
 import io
 import json
 import os
-from datetime import datetime
 
 import boto3
 import pandas as pd
@@ -39,8 +38,17 @@ def clean(records):
     df = pd.DataFrame(records)
     before = len(df)
 
+    # Socrata's :updated_at says when the source record last changed. Gold uses it to keep the
+    # newest version of an amended crash. Bronze files fetched before the extractor requested
+    # system fields don't have it, so the column is simply null for them.
+    updated_at = df[":updated_at"] if ":updated_at" in df else None
+
     # Keep only the useful columns (missing ones become empty)
     df = df.reindex(columns=KEEP_COLUMNS)
+    if updated_at is not None:
+        df["source_updated_at"] = pd.to_datetime(updated_at, utc=True, errors="coerce").astype("datetime64[us, UTC]")
+    else:
+        df["source_updated_at"] = pd.Series(pd.NaT, index=df.index, dtype="datetime64[us, UTC]")
 
     # Fix types: text -> datetime and numbers
     df["crash_date"] = pd.to_datetime(df["crash_date"], errors="coerce")
@@ -71,8 +79,9 @@ def handle_message(ch, method, properties, body):
     # 3. Write Parquet to silver
     buffer = io.BytesIO()
     df.to_parquet(buffer, index=False)
-    now = datetime.now()
-    silver_key = f"crashes/{now:%Y-%m-%d}/clean_{now:%H%M%S}.parquet"
+    # Mirror the Bronze key (crashes/<date>/<time>_<mode>_pageNN.json -> .parquet). Names stay
+    # unique per page, and a redelivered message overwrites its own file instead of duplicating it.
+    silver_key = msg["key"].removesuffix(".json") + ".parquet"
     s3.put_object(Bucket="silver", Key=silver_key, Body=buffer.getvalue())
     print(f"Saved to silver/{silver_key}")
 

@@ -20,13 +20,23 @@ con.execute(f"""
     );
 """)
 
-# Read every silver file and keep one row per crash (latest version wins)
+# Read every Silver file and keep one row per crash (the newest version wins).
+# - union_by_name: older Silver files have no source_updated_at column. Match columns by name
+#   and fill the gap with NULL instead of failing on the differing schemas.
+# - Prefer the latest source_updated_at (when the city last amended the record). Rows without
+#   it, loaded before the extractor requested system fields, fall back to the newest file.
+#   NULLS LAST means any row with a real timestamp beats one without.
+# Gold is a full rebuild from all of Silver on every run: simple and always consistent, and at
+# this scale (~100K rows) it takes seconds. Much larger data would call for an incremental MERGE.
 con.execute("""
     CREATE TABLE crashes AS
     SELECT * EXCLUDE (rn) FROM (
         SELECT *,
-               ROW_NUMBER() OVER (PARTITION BY crash_record_id ORDER BY filename DESC) AS rn
-        FROM read_parquet('s3://silver/crashes/**/*.parquet', filename = true)
+               ROW_NUMBER() OVER (
+                   PARTITION BY crash_record_id
+                   ORDER BY source_updated_at DESC NULLS LAST, filename DESC
+               ) AS rn
+        FROM read_parquet('s3://silver/crashes/**/*.parquet', filename = true, union_by_name = true)
     )
     WHERE rn = 1;
 """)
