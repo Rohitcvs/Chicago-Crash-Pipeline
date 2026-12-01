@@ -18,11 +18,14 @@ from sklearn.metrics import average_precision_score, classification_report, roc_
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from model_registry import gate_failures, versions_to_delete
+
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
 # Model validation gate: a new model replaces the live one (latest/) only if it passes both checks.
 MIN_ROC_AUC = 0.78   # absolute floor: random guessing scores 0.5, recent models score about 0.81
 MAX_AUC_DROP = 0.01  # largest allowed drop below the current latest model's ROC AUC
+KEEP_VERSIONS = 30   # versions kept under versions/ (the one latest/ came from is never deleted)
 
 MODEL_BUCKET = "models"
 MODEL_PREFIX = "injury_model"  # versions/<UTC timestamp>/ for every run, latest/ for the live model
@@ -157,6 +160,23 @@ def current_latest_metrics():
     return json.loads(obj["Body"].read())
 
 
+def prune_versions(protected):
+    """Keep the newest KEEP_VERSIONS versions, plus `protected` (the one latest/ came from)."""
+    prefix = f"{MODEL_PREFIX}/versions/"
+    paginator = s3.get_paginator("list_objects_v2")
+    versions = [
+        p["Prefix"].removeprefix(prefix).rstrip("/")
+        for page in paginator.paginate(Bucket=MODEL_BUCKET, Prefix=prefix, Delimiter="/")
+        for p in page.get("CommonPrefixes", [])
+    ]
+    old = versions_to_delete(versions, KEEP_VERSIONS, protected)
+    for v in old:
+        for page in paginator.paginate(Bucket=MODEL_BUCKET, Prefix=f"{prefix}{v}/"):
+            for obj in page.get("Contents", []):
+                s3.delete_object(Bucket=MODEL_BUCKET, Key=obj["Key"])
+    print(f"Version retention: {len(versions) - len(old)} kept, {len(old)} deleted (limit {KEEP_VERSIONS})")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     files = {"injury_model.joblib": os.path.join(tmp, "injury_model.joblib"),
              "metrics.json": os.path.join(tmp, "metrics.json")}
@@ -167,29 +187,26 @@ with tempfile.TemporaryDirectory() as tmp:
     upload(f"versions/{version}", files)
     print(f"\nSaved version s3://{MODEL_BUCKET}/{MODEL_PREFIX}/versions/{version}/")
 
-    # 7. Validation gate
+    # 7. Validation gate (rules in model_registry.gate_failures)
     new_auc = results[best_name]["roc_auc"]
-    failures = []
-    if new_auc < MIN_ROC_AUC:
-        failures.append(f"ROC AUC {new_auc:.3f} is below the minimum of {MIN_ROC_AUC:.3f}")
-
     current = current_latest_metrics()
+    current_auc = None
     if current is None:
         print("No model in latest/ yet, so the comparison check is skipped")
     else:
         current_auc = current["results"][current["best_model"]]["roc_auc"]
         print(f"Current latest: version {current.get('version', 'unknown')}, ROC AUC {current_auc:.3f}")
-        if new_auc < current_auc - MAX_AUC_DROP:
-            failures.append(f"ROC AUC {new_auc:.3f} is more than {MAX_AUC_DROP} below "
-                            f"the current model's {current_auc:.3f}")
+    failures = gate_failures(new_auc, current_auc, MIN_ROC_AUC, MAX_AUC_DROP)
 
     if failures:
         print("Validation gate FAILED, keeping the current latest model:")
         for reason in failures:
             print(f"  - {reason}")
+        prune_versions(protected=current.get("version") if current else None)
         sys.exit(1)  # non-zero exit marks the Airflow task as failed
 
     # 8. Promote
     upload("latest", files)
     print(f"Validation gate passed (ROC AUC {new_auc:.3f}). Promoted version {version} "
           f"to s3://{MODEL_BUCKET}/{MODEL_PREFIX}/latest/")
+    prune_versions(protected=version)
