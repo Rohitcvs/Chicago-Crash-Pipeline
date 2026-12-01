@@ -36,11 +36,13 @@ Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches
   - `crash_features`: one row per crash with engineered features (`is_weekend`, `is_night`, `has_injury`)
   - `daily_summary`: crashes, injuries and fatalities per day
   - `cause_summary`: crash count and injury rate per primary cause
-- **ML (scikit-learn):** trains logistic regression and gradient boosting on `crash_features` to predict `has_injury`, keeps the model with the higher ROC AUC, and uploads it with its metrics to the `models` bucket.
+- **ML (scikit-learn):** trains logistic regression and gradient boosting on `crash_features` to predict `has_injury`, keeps the model with the higher ROC AUC, and saves it with its metrics as a new version in the `models` bucket. A validation gate decides whether that version is promoted to `latest/`, the model the dashboard serves.
 - **Dashboard (Streamlit):** three pages:
-  - **Overview:** daily trend, causes, time of day, weather, lighting and a crash map
+  - **Overview:** daily trend, causes, time of day, weather, lighting and a crash map, with a date range filter
   - **Injury Model:** model comparison, feature importance and an interactive risk predictor
-  - **Deep Dive:** 13 charts with month and weather filters
+  - **Deep Dive:** 13 charts with date range, month and weather filters
+
+  Gold keeps the full history, including old crashes whose reports were amended recently, so the date filter defaults to Jan 1, 2026 through today.
 - **Orchestration (Airflow):** a daily DAG runs extract, waits for the transformer to drain the queue, rebuilds Gold and retrains the model. Each step runs as its own container.
 
 ## Tech stack
@@ -77,7 +79,7 @@ Run the pipeline:
 docker compose up -d --build        # storage, queue, buckets, transformer, dashboard
 docker compose run --rm extractor -mode full   # initial backfill: newest 100K crashes into Bronze
 docker compose run --rm gold                   # build the Gold tables
-docker compose run --rm trainer                # train the model, uploads it to s3://models/injury_model/
+docker compose run --rm trainer                # train, save a version, promote it if it passes the gate
 ```
 
 Then open the dashboard at **http://localhost:8501**.
@@ -135,11 +137,15 @@ docker compose exec airflow airflow tasks test chicago_crash_pipeline build_gold
 
 This uses `airflow standalone` (all Airflow components in one container with SQLite), which is meant for local development. Production would run the scheduler, API server and DAG processor as separate services backed by Postgres.
 
-## Results
+## Results (100K snapshot, Nov 2026)
+
+These results come from the initial 100,000-crash backfill and are kept as a fixed snapshot in `ml/metrics.json`. Since incremental loads change the data daily, every retrain writes its live metrics to `s3://models/injury_model/`:
+- **`versions/<timestamp>/metrics.json`:** every training run.
+- **`latest/metrics.json`:** the model currently served.
 
 ### Model performance
 
-Models were evaluated on the newest 20,000 crashes after training on the older 80,000 (from `ml/metrics.json`):
+Models were evaluated on the newest 20,000 crashes after training on the older 80,000:
 
 | Model | ROC AUC | Average precision |
 |---|---|---|
@@ -179,7 +185,12 @@ From the Gold tables (100,000 crashes, January to November 2026):
   - **The watermark:** after each successful incremental run, the extractor saves the newest `:updated_at` it saw to `s3://bronze/_state/crashes_watermark.json`. The next run asks the API only for records updated after that point.
   - **Why `:updated_at`:** it is Socrata's last-modified time. Crash reports are amended after the fact (for example, an injury added days later), which changes `:updated_at` but not `crash_date`, so a `crash_date` watermark would miss those corrections.
   - **Safe to re-run:** the watermark moves only after every page has been saved and published, so a failed run is retried from the same point. Re-running with nothing new publishes nothing.
+  - **Lookback window:** each run re-reads the 10 minutes before the watermark (configurable with `-lookback`). This catches records that only become visible in the API after a run has passed their timestamp, for example the tail of a large batch still being written. Re-read rows are published only alongside genuinely new ones, and Gold's dedupe turns them into no-ops.
   - **Versions in Gold:** Gold keeps the version with the latest `source_updated_at`, so an amended crash replaces its old row instead of being counted twice.
+- **Model versioning and a validation gate:**
+  - **Versioning:** every training run is saved under `s3://models/injury_model/versions/<UTC timestamp>/`, so any model can be traced or rolled back.
+  - **The gate:** a version is promoted to `latest/` only if its ROC AUC is at least 0.78 and no more than 0.01 below the current `latest/` model.
+  - **On failure:** the live model stays in place and the trainer exits non-zero, so the Airflow task fails visibly instead of quietly serving a worse model.
 - **Resilient extraction:** each page is retried up to 5 times with increasing waits (30s, 60s, ...). Failures exit with a non-zero code so Airflow marks the task as failed. In full mode, `-start` resumes a backfill from a failed page.
 - **RustFS instead of MinIO:** in October 2025 MinIO stopped publishing free community Docker images. RustFS is an S3-compatible alternative with an official image, and the services use it through standard S3 APIs (AWS SDK for Go, boto3 and DuckDB httpfs).
 - **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose.
@@ -200,8 +211,8 @@ Chicago-Crash-Pipeline/
 ├── gold/
 │   └── build_gold.py         # DuckDB: Silver -> Gold tables
 ├── ml/
-│   ├── train.py              # model training, evaluation and upload to s3://models
-│   └── metrics.json          # latest results
+│   ├── train.py              # training, evaluation, versioning and validation gate
+│   └── metrics.json          # results snapshot (100K backfill, Nov 2026)
 ├── dashboard/
 │   ├── Overview.py
 │   └── pages/
