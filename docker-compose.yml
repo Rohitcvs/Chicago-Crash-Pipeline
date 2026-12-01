@@ -114,8 +114,6 @@ services:
     <<: *python
     profiles: ["jobs"]
     command: python ml/train.py
-    volumes:
-      - ./ml:/app/ml  # so ml/metrics.json lands in the repo; the model itself goes to s3://models
     depends_on:
       create-buckets:
         condition: service_completed_successfully

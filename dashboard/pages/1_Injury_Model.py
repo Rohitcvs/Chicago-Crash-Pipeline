@@ -17,7 +17,7 @@ st.set_page_config(page_title="Injury Model", layout="wide")
 
 
 MODEL_BUCKET = "models"
-MODEL_PREFIX = "injury_model"
+MODEL_PREFIX = "injury_model/latest"  # the trainer promotes a model here only if it passes its validation gate
 
 
 @st.cache_resource

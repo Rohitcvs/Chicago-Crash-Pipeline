@@ -1,5 +1,8 @@
 import json
 import os
+import sys
+import tempfile
+from datetime import datetime, timezone
 
 import boto3
 import duckdb
@@ -16,6 +19,13 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
+
+# Model validation gate: a new model replaces the live one (latest/) only if it passes both checks.
+MIN_ROC_AUC = 0.78   # absolute floor: random guessing scores 0.5, recent models score about 0.81
+MAX_AUC_DROP = 0.01  # largest allowed drop below the current latest model's ROC AUC
+
+MODEL_BUCKET = "models"
+MODEL_PREFIX = "injury_model"  # versions/<UTC timestamp>/ for every run, latest/ for the live model
 
 # 1. Load the Gold feature table from RustFS
 con = duckdb.connect()
@@ -103,21 +113,21 @@ importance = (
 print("\nMost important features:")
 print(importance.head(8).to_string(index=False))
 
-# 6. Save the model and its metrics
-joblib.dump(best, "ml/injury_model.joblib")
-with open("ml/metrics.json", "w") as f:
-    json.dump({
-        "best_model": best_name,
-        "results": results,
-        "train_rows": len(train),
-        "test_rows": len(test),
-        # Share of test crashes with an injury = the average precision of random guessing
-        "test_positive_rate": round(float(y_test.mean()), 3),
-        "importance": importance.round(4).to_dict(orient="records"),
-    }, f, indent=2)
-print("\nSaved ml/injury_model.joblib and ml/metrics.json")
+# 6. Save this run as an immutable version, promoted or not, so every model stays traceable.
+# Files go to a temp folder first: ml/metrics.json in the repo is a committed snapshot and is not
+# overwritten by training runs.
+version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+metrics = {
+    "version": version,
+    "best_model": best_name,
+    "results": results,
+    "train_rows": len(train),
+    "test_rows": len(test),
+    # Share of test crashes with an injury = the average precision of random guessing
+    "test_positive_rate": round(float(y_test.mean()), 3),
+    "importance": importance.round(4).to_dict(orient="records"),
+}
 
-# 7. Upload both to object storage so any container (dashboard, Airflow tasks) can load them
 s3 = boto3.client(
     "s3",
     endpoint_url=os.getenv("S3_ENDPOINT", "http://localhost:9000"),
@@ -130,6 +140,56 @@ s3 = boto3.client(
         response_checksum_validation="when_required",
     ),
 )
-for name in ["injury_model.joblib", "metrics.json"]:
-    s3.upload_file(f"ml/{name}", "models", f"injury_model/{name}")
-print("Uploaded to s3://models/injury_model/")
+
+
+def upload(folder, files):
+    # Model first, metrics last: metrics.json appearing means the pair is complete
+    for name in ["injury_model.joblib", "metrics.json"]:
+        s3.upload_file(files[name], MODEL_BUCKET, f"{MODEL_PREFIX}/{folder}/{name}")
+
+
+def current_latest_metrics():
+    """Metrics of the live model, or None if nothing has been promoted yet."""
+    try:
+        obj = s3.get_object(Bucket=MODEL_BUCKET, Key=f"{MODEL_PREFIX}/latest/metrics.json")
+    except s3.exceptions.NoSuchKey:
+        return None
+    return json.loads(obj["Body"].read())
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    files = {"injury_model.joblib": os.path.join(tmp, "injury_model.joblib"),
+             "metrics.json": os.path.join(tmp, "metrics.json")}
+    joblib.dump(best, files["injury_model.joblib"])
+    with open(files["metrics.json"], "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    upload(f"versions/{version}", files)
+    print(f"\nSaved version s3://{MODEL_BUCKET}/{MODEL_PREFIX}/versions/{version}/")
+
+    # 7. Validation gate
+    new_auc = results[best_name]["roc_auc"]
+    failures = []
+    if new_auc < MIN_ROC_AUC:
+        failures.append(f"ROC AUC {new_auc:.3f} is below the minimum of {MIN_ROC_AUC:.3f}")
+
+    current = current_latest_metrics()
+    if current is None:
+        print("No model in latest/ yet, so the comparison check is skipped")
+    else:
+        current_auc = current["results"][current["best_model"]]["roc_auc"]
+        print(f"Current latest: version {current.get('version', 'unknown')}, ROC AUC {current_auc:.3f}")
+        if new_auc < current_auc - MAX_AUC_DROP:
+            failures.append(f"ROC AUC {new_auc:.3f} is more than {MAX_AUC_DROP} below "
+                            f"the current model's {current_auc:.3f}")
+
+    if failures:
+        print("Validation gate FAILED, keeping the current latest model:")
+        for reason in failures:
+            print(f"  - {reason}")
+        sys.exit(1)  # non-zero exit marks the Airflow task as failed
+
+    # 8. Promote
+    upload("latest", files)
+    print(f"Validation gate passed (ROC AUC {new_auc:.3f}). Promoted version {version} "
+          f"to s3://{MODEL_BUCKET}/{MODEL_PREFIX}/latest/")
