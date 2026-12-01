@@ -1,0 +1,13 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The pipeline scripts aren't an installable package; let tests import them by module name
+pythonpath = ["transformer", "gold", "ml", "quality"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["transformer", "gold", "ml", "quality", "dashboard", "airflow/dags", "tests"]
+
+[tool.ruff.lint]
+# E/F: pycodestyle errors and pyflakes (unused imports, undefined names); I: import sorting
+select = ["E", "F", "I"]

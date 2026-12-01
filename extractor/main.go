@@ -105,6 +105,45 @@ func getenv(key, fallback string) string {
 	return fallback
 }
 
+// fullQuery builds the API query for one page of the full backfill (newest crashes first).
+func fullQuery(page int) url.Values {
+	return url.Values{
+		"$select": {":*, *"}, // include :updated_at so Silver/Gold can tell versions apart
+		"$order":  {"crash_date DESC,crash_record_id"},
+		"$limit":  {fmt.Sprint(pageSize)},
+		"$offset": {fmt.Sprint((page - 1) * pageSize)},
+	}
+}
+
+// incrementalQuery builds the API query for one page of records updated after `from`.
+// Sorting by :updated_at with :id as a tie-breaker gives a stable order for offset paging.
+// The tie-breaker matters: the city updates records in batches that share one timestamp.
+func incrementalQuery(from string, offset int) url.Values {
+	return url.Values{
+		"$select": {":*, *"},
+		"$where":  {fmt.Sprintf(":updated_at > '%s'", from)},
+		"$order":  {":updated_at, :id"},
+		"$limit":  {fmt.Sprint(pageSize)},
+		"$offset": {fmt.Sprint(offset)},
+	}
+}
+
+// lookbackStart parses the watermark and returns it, plus the API lower bound
+// (watermark minus lookback) formatted for the $where filter.
+func lookbackStart(watermark string, lookback time.Duration) (time.Time, string, error) {
+	wmTime, err := time.Parse(time.RFC3339Nano, watermark)
+	if err != nil {
+		return time.Time{}, "", fmt.Errorf("watermark %q is not a valid timestamp: %w", watermark, err)
+	}
+	return wmTime, wmTime.Add(-lookback).UTC().Format("2006-01-02T15:04:05.000Z"), nil
+}
+
+// bronzeKey names a raw page: crashes/<date>/<HHMMSS>_<mode>_pageNN.json
+func bronzeKey(runTime time.Time, mode string, page int) string {
+	return fmt.Sprintf("crashes/%s/%s_%s_page%02d.json",
+		runTime.Format("2006-01-02"), runTime.Format("150405"), mode, page)
+}
+
 // pipeline holds the connections shared by both modes.
 type pipeline struct {
 	ctx     context.Context
@@ -116,8 +155,7 @@ type pipeline struct {
 
 // savePage stores one raw page in Bronze, then announces it on RabbitMQ for the transformer.
 func (p *pipeline) savePage(page int, body []byte, count int) error {
-	key := fmt.Sprintf("crashes/%s/%s_%s_page%02d.json",
-		p.runTime.Format("2006-01-02"), p.runTime.Format("150405"), p.mode, page)
+	key := bronzeKey(p.runTime, p.mode, page)
 
 	_, err := p.store.PutObject(p.ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(bronzeBucket),
@@ -152,13 +190,7 @@ func (p *pipeline) savePage(page int, body []byte, count int) error {
 func (p *pipeline) runFull(startPage int) error {
 	total := 0
 	for page := startPage; page <= totalPages; page++ {
-		query := url.Values{
-			"$select": {":*, *"}, // include :updated_at so Silver/Gold can tell versions apart
-			"$order":  {"crash_date DESC,crash_record_id"},
-			"$limit":  {fmt.Sprint(pageSize)},
-			"$offset": {fmt.Sprint((page - 1) * pageSize)},
-		}
-		body, records, err := fetchPage(query, page)
+		body, records, err := fetchPage(fullQuery(page), page)
 		if err != nil {
 			return fmt.Errorf("page %d failed: %w (re-run with -mode full -start %d)", page, err, page)
 		}
@@ -199,17 +231,16 @@ func (p *pipeline) runIncremental(since string, lookback time.Duration) error {
 		from = since
 		fmt.Printf("No watermark at s3://%s/%s yet, starting from -since %s\n", bronzeBucket, watermarkKey, since)
 	} else {
-		wmTime, err = time.Parse(time.RFC3339Nano, wm.LastUpdatedAt)
-		if err != nil {
-			return fmt.Errorf("watermark %q is not a valid timestamp: %w", wm.LastUpdatedAt, err)
-		}
-		maxUpdated, maxTime = wm.LastUpdatedAt, wmTime
 		// Lookback: re-read a short window before the watermark. A record can become visible in
 		// the API after a run has already moved past its :updated_at (for example, the end of a
 		// large batch still being written while we read), and a strict "> watermark" filter would
 		// skip it forever. Re-read rows are harmless: Gold keeps one row per crash_record_id, and
 		// identical versions simply tie.
-		from = wmTime.Add(-lookback).UTC().Format("2006-01-02T15:04:05.000Z")
+		wmTime, from, err = lookbackStart(wm.LastUpdatedAt, lookback)
+		if err != nil {
+			return err
+		}
+		maxUpdated, maxTime = wm.LastUpdatedAt, wmTime
 		fmt.Printf("Watermark: %s. Reading records updated after %s (%s lookback)\n", wm.LastUpdatedAt, from, lookback)
 	}
 
@@ -220,19 +251,10 @@ func (p *pipeline) runIncremental(since string, lookback time.Duration) error {
 	seenNew := !found
 	total, newCount := 0, 0
 
-	// Sorting by :updated_at with :id as a tie-breaker gives a stable order for offset paging.
-	// The tie-breaker matters: the city updates records in batches that share one timestamp.
 	for page, offset := 1, 0; ; page, offset = page+1, offset+pageSize {
-		query := url.Values{
-			"$select": {":*, *"},
-			"$where":  {fmt.Sprintf(":updated_at > '%s'", from)},
-			"$order":  {":updated_at, :id"},
-			"$limit":  {fmt.Sprint(pageSize)},
-			"$offset": {fmt.Sprint(offset)},
-		}
 		// No -start here: the watermark only moves after a complete run, so a failed run is
 		// simply retried from the same watermark.
-		body, records, err := fetchPage(query, page)
+		body, records, err := fetchPage(incrementalQuery(from, offset), page)
 		if err != nil {
 			return fmt.Errorf("page %d failed: %w (watermark not moved, safe to re-run)", page, err)
 		}
