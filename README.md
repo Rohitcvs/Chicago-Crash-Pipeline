@@ -26,9 +26,13 @@ flowchart LR
 
 Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches.
 
-- **Extract (Go):** pages through the [Traffic Crashes dataset](https://data.cityofchicago.org/resource/85ca-t3if.json) (10 pages × 10,000 records, newest first). Each raw page is saved to the `bronze` bucket, and a persistent message with its key is published to the `bronze_files` queue.
-- **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, drops rows without an ID or date, removes duplicates, and treats 0/0 coordinates as missing. The result is written as Parquet to `silver`.
-- **Gold (DuckDB):** reads all Silver Parquet directly over S3, keeps the latest version of each `crash_record_id`, and writes three tables to `gold`:
+- **Extract (Go):** reads the [Traffic Crashes dataset](https://data.cityofchicago.org/resource/85ca-t3if.json) in one of two modes:
+  - **`-mode full`:** the initial backfill, the newest 100,000 crashes (10 pages × 10,000).
+  - **`-mode incremental` (default):** only records created or amended since the last run, tracked by a watermark.
+
+  Each raw page is saved to the `bronze` bucket, and a persistent message with its key is published to the `bronze_files` queue.
+- **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, drops rows without an ID or date, removes duplicates, and treats 0/0 coordinates as missing. It also keeps the source's last-updated time as `source_updated_at`. The result is written as Parquet to `silver`.
+- **Gold (DuckDB):** reads all Silver Parquet directly over S3, keeps the most recently updated version of each `crash_record_id`, and writes three tables to `gold`:
   - `crash_features`: one row per crash with engineered features (`is_weekend`, `is_night`, `has_injury`)
   - `daily_summary`: crashes, injuries and fatalities per day
   - `cause_summary`: crash count and injury rate per primary cause
@@ -71,16 +75,23 @@ Run the pipeline:
 
 ```bash
 docker compose up -d --build        # storage, queue, buckets, transformer, dashboard
-docker compose run --rm extractor   # fetch 100K crashes into Bronze (transformer fills Silver)
-docker compose run --rm gold        # build the Gold tables
-docker compose run --rm trainer     # train the model, uploads it to s3://models/injury_model/
+docker compose run --rm extractor -mode full   # initial backfill: newest 100K crashes into Bronze
+docker compose run --rm gold                   # build the Gold tables
+docker compose run --rm trainer                # train the model, uploads it to s3://models/injury_model/
 ```
 
 Then open the dashboard at **http://localhost:8501**.
 
+To pick up new and amended crashes later, run the extractor without flags (incremental is the default), then `gold` again:
+
+```bash
+docker compose run --rm extractor   # only records changed since the last run
+```
+
 Notes:
-- **Wait before building Gold:** the transformer processes files as they arrive. Run `docker compose logs -f transformer` to watch it finish all 10 pages, then run `gold`.
-- **Resuming a failed extract:** if the extractor fails partway, resume from the failed page, e.g. `docker compose run --rm extractor -start 4`.
+- **Wait before building Gold:** the transformer processes files as they arrive. Run `docker compose logs -f transformer` to watch it finish every page, then run `gold`.
+- **Resuming a failed backfill:** if a full run fails partway, resume from the failed page, e.g. `docker compose run --rm extractor -mode full -start 4`. A failed incremental run needs no flag, because it simply starts again from the same watermark.
+- **First incremental run:** with no watermark yet, it starts from `-since` (default: 7 days ago), e.g. `-since 2026-11-29`. Records already loaded by the backfill are deduplicated in Gold.
 
 | Service | URL | Credentials |
 |---|---|---|
@@ -97,6 +108,7 @@ The `chicago_crash_pipeline` DAG runs the batch jobs daily in order:
 extract >> wait_for_transformer >> build_gold >> train_model
 ```
 
+- **`extract`** runs in incremental mode, so a daily run only fetches that day's new and amended records.
 - **`wait_for_transformer`** is a sensor. It polls the RabbitMQ management API every 30 seconds (for up to 30 minutes) and continues once `bronze_files` has no waiting or in-progress messages.
 - **Retries:** every task retries twice, 5 minutes apart.
 - **One run at a time:** only one run is active, and missed days are not backfilled.
@@ -163,7 +175,12 @@ From the Gold tables (100,000 crashes, January to November 2026):
 - **Message queue between extract and transform:** the services are decoupled, so either can be restarted or scaled independently. The queue is durable and messages are persistent. The transformer acknowledges a message only after its Silver file is written, so a crash mid-processing leads to redelivery instead of data loss. Any resulting duplicates are removed in Gold.
 - **Medallion architecture:** raw API responses are kept untouched in Bronze, so Silver can be regenerated with new cleaning rules without calling the API again. Gold is rebuilt from all of Silver on every run.
 - **Time-based train/test split:** the model trains on older crashes and is tested on the newest 20%. This mirrors real use (predicting future crashes) and avoids the leakage a random split would allow.
-- **Resilient extraction:** each page is retried up to 5 times with increasing waits (30s, 60s, ...). The `-start` flag resumes from a failed page instead of re-downloading everything.
+- **Incremental loads with a watermark:**
+  - **The watermark:** after each successful incremental run, the extractor saves the newest `:updated_at` it saw to `s3://bronze/_state/crashes_watermark.json`. The next run asks the API only for records updated after that point.
+  - **Why `:updated_at`:** it is Socrata's last-modified time. Crash reports are amended after the fact (for example, an injury added days later), which changes `:updated_at` but not `crash_date`, so a `crash_date` watermark would miss those corrections.
+  - **Safe to re-run:** the watermark moves only after every page has been saved and published, so a failed run is retried from the same point. Re-running with nothing new publishes nothing.
+  - **Versions in Gold:** Gold keeps the version with the latest `source_updated_at`, so an amended crash replaces its old row instead of being counted twice.
+- **Resilient extraction:** each page is retried up to 5 times with increasing waits (30s, 60s, ...). Failures exit with a non-zero code so Airflow marks the task as failed. In full mode, `-start` resumes a backfill from a failed page.
 - **RustFS instead of MinIO:** in October 2025 MinIO stopped publishing free community Docker images. RustFS is an S3-compatible alternative with an official image, and the services use it through standard S3 APIs (AWS SDK for Go, boto3 and DuckDB httpfs).
 - **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose.
 - **Airflow tasks run as Docker containers:** each task uses DockerOperator to start the same image the service uses on its own. Airflow only schedules and monitors, so its image doesn't need Go, pandas or scikit-learn, and the jobs behave identically whether run by hand or by the DAG. For the same reason the model lives in an S3 bucket rather than a local folder: short-lived task containers and the dashboard can all reach it over the network.
@@ -198,7 +215,6 @@ Chicago-Crash-Pipeline/
 
 ## Possible next steps
 
-- **Incremental loads:** fetch only crashes newer than the last run instead of the latest 100K.
 - **More data:** join the related People and Vehicles datasets for richer features (age, safety equipment, vehicle type).
 - **Bronze replay:** add a script that re-publishes Bronze keys to rebuild Silver.
 - **Quality:** add unit tests for the cleaning and feature logic, data quality checks, and CI with GitHub Actions.
