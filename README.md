@@ -16,8 +16,15 @@ flowchart LR
     DK --> GO[(Gold tables)]
     GO --> DB[Streamlit dashboard]
     GO --> ML[ML training]
-    ML -->|injury_model.joblib| DB
+    ML -->|model + metrics| MO[(Models bucket)]
+    MO --> DB
+    AF{{Airflow DAG<br/>daily}} -.->|1. extract| EX
+    AF -.->|2. wait for queue| Q
+    AF -.->|3. build Gold| DK
+    AF -.->|4. train| ML
 ```
+
+Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches.
 
 - **Extract (Go):** pages through the [Traffic Crashes dataset](https://data.cityofchicago.org/resource/85ca-t3if.json) (10 pages × 10,000 records, newest first). Each raw page is saved to the `bronze` bucket, and a persistent message with its key is published to the `bronze_files` queue.
 - **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, drops rows without an ID or date, removes duplicates, and treats 0/0 coordinates as missing. The result is written as Parquet to `silver`.
@@ -25,11 +32,12 @@ flowchart LR
   - `crash_features`: one row per crash with engineered features (`is_weekend`, `is_night`, `has_injury`)
   - `daily_summary`: crashes, injuries and fatalities per day
   - `cause_summary`: crash count and injury rate per primary cause
-- **ML (scikit-learn):** trains logistic regression and gradient boosting on `crash_features` to predict `has_injury`, keeps the model with the higher ROC AUC, and saves it with its metrics.
+- **ML (scikit-learn):** trains logistic regression and gradient boosting on `crash_features` to predict `has_injury`, keeps the model with the higher ROC AUC, and uploads it with its metrics to the `models` bucket.
 - **Dashboard (Streamlit):** three pages:
   - **Overview:** daily trend, causes, time of day, weather, lighting and a crash map
   - **Injury Model:** model comparison, feature importance and an interactive risk predictor
   - **Deep Dive:** 13 charts with month and weather filters
+- **Orchestration (Airflow):** a daily DAG runs extract, waits for the transformer to drain the queue, rebuilds Gold and retrains the model. Each step runs as its own container.
 
 ## Tech stack
 
@@ -41,7 +49,8 @@ flowchart LR
 | Processing | pandas, DuckDB (httpfs extension) |
 | ML | scikit-learn (logistic regression, histogram gradient boosting), joblib |
 | Dashboard | Streamlit, Plotly |
-| Infrastructure | Docker, Docker Compose (multi-stage Go build, shared Python image, healthchecks, one-shot bucket setup) |
+| Orchestration | Apache Airflow 3 (DockerOperator, sensors) |
+| Infrastructure | Docker, Docker Compose (multi-stage Go build, shared Python image, healthchecks, one-shot bucket setup, profiles) |
 
 ## Quick start
 
@@ -64,7 +73,7 @@ Run the pipeline:
 docker compose up -d --build        # storage, queue, buckets, transformer, dashboard
 docker compose run --rm extractor   # fetch 100K crashes into Bronze (transformer fills Silver)
 docker compose run --rm gold        # build the Gold tables
-docker compose run --rm trainer     # train the model, writes ml/injury_model.joblib
+docker compose run --rm trainer     # train the model, uploads it to s3://models/injury_model/
 ```
 
 Then open the dashboard at **http://localhost:8501**.
@@ -79,6 +88,40 @@ Notes:
 | RabbitMQ management | http://localhost:15672 | `guest` / `guest` |
 
 These are default local development credentials only. Do not use them in a deployed environment.
+
+## Run on a schedule with Airflow
+
+The `chicago_crash_pipeline` DAG runs the batch jobs daily in order:
+
+```
+extract >> wait_for_transformer >> build_gold >> train_model
+```
+
+- **`wait_for_transformer`** is a sensor. It polls the RabbitMQ management API every 30 seconds (for up to 30 minutes) and continues once `bronze_files` has no waiting or in-progress messages.
+- **Retries:** every task retries twice, 5 minutes apart.
+- **One run at a time:** only one run is active, and missed days are not backfilled.
+
+Start Airflow (after `docker compose up -d --build`):
+
+```bash
+docker compose --profile airflow up -d --build airflow
+```
+
+Open **http://localhost:8080** and log in as `admin`. The password is generated on first start:
+
+```bash
+docker compose exec airflow cat /opt/airflow/simple_auth_manager_passwords.json.generated
+```
+
+In Git Bash on Windows, prefix the command with `MSYS_NO_PATHCONV=1` so the container path isn't rewritten.
+
+The DAG starts paused, so nothing hits the city's API until you unpause it in the UI. To run a single task without the rest of the DAG:
+
+```bash
+docker compose exec airflow airflow tasks test chicago_crash_pipeline build_gold
+```
+
+This uses `airflow standalone` (all Airflow components in one container with SQLite), which is meant for local development. Production would run the scheduler, API server and DAG processor as separate services backed by Postgres.
 
 ## Results
 
@@ -123,6 +166,7 @@ From the Gold tables (100,000 crashes, January to November 2026):
 - **Resilient extraction:** each page is retried up to 5 times with increasing waits (30s, 60s, ...). The `-start` flag resumes from a failed page instead of re-downloading everything.
 - **RustFS instead of MinIO:** in October 2025 MinIO stopped publishing free community Docker images. RustFS is an S3-compatible alternative with an official image, and the services use it through standard S3 APIs (AWS SDK for Go, boto3 and DuckDB httpfs).
 - **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose.
+- **Airflow tasks run as Docker containers:** each task uses DockerOperator to start the same image the service uses on its own. Airflow only schedules and monitors, so its image doesn't need Go, pandas or scikit-learn, and the jobs behave identically whether run by hand or by the DAG. For the same reason the model lives in an S3 bucket rather than a local folder: short-lived task containers and the dashboard can all reach it over the network.
 
 ## Project structure
 
@@ -139,18 +183,21 @@ Chicago-Crash-Pipeline/
 ├── gold/
 │   └── build_gold.py         # DuckDB: Silver -> Gold tables
 ├── ml/
-│   ├── train.py              # model training and evaluation
+│   ├── train.py              # model training, evaluation and upload to s3://models
 │   └── metrics.json          # latest results
-└── dashboard/
-    ├── Overview.py
-    └── pages/
-        ├── 1_Injury_Model.py
-        └── 2_Deep_Dive.py
+├── dashboard/
+│   ├── Overview.py
+│   └── pages/
+│       ├── 1_Injury_Model.py
+│       └── 2_Deep_Dive.py
+└── airflow/
+    ├── Dockerfile            # Airflow + Docker provider
+    └── dags/
+        └── chicago_crash_pipeline.py
 ```
 
 ## Possible next steps
 
-- **Scheduling:** run the extract, Gold and training jobs on a schedule with Airflow or cron.
 - **Incremental loads:** fetch only crashes newer than the last run instead of the latest 100K.
 - **More data:** join the related People and Vehicles datasets for richer features (age, safety equipment, vehicle type).
 - **Bronze replay:** add a script that re-publishes Bronze keys to rebuild Silver.
