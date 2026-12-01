@@ -3,8 +3,9 @@ Chicago crash pipeline: daily orchestration of the batch jobs.
 
     extract >> wait_for_transformer >> build_gold >> train_model
 
-- extract: runs the Go extractor container, which saves the latest crashes to the Bronze
-  bucket and announces each file on the RabbitMQ `bronze_files` queue.
+- extract: runs the Go extractor in incremental mode. It loads only records changed since the
+  last successful run (tracked by a watermark in the Bronze bucket), saves them to Bronze and
+  announces each file on the RabbitMQ `bronze_files` queue.
 - wait_for_transformer: the always-on transformer service turns Bronze files into Silver
   Parquet. This sensor waits until the queue is drained (nothing waiting or in progress).
 - build_gold: rebuilds the Gold tables from all of Silver with DuckDB.
@@ -54,6 +55,7 @@ with DAG(
     extract = DockerOperator(
         task_id="extract",
         image="crash-extractor",
+        command=["-mode", "incremental"],  # only records changed since the last run's watermark
         environment={
             "S3_ENDPOINT": S3_ENDPOINT,
             "RABBITMQ_URL": "amqp://guest:guest@rabbitmq:5672/",

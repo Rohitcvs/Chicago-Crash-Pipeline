@@ -136,6 +136,8 @@ services:
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"  # nothing runs until you unpause it
       SOCRATA_APP_TOKEN: ${SOCRATA_APP_TOKEN:-}
     volumes:
+      # AIRFLOW_HOME: SQLite DB, logs, config and the generated password survive recreation
+      - airflow_data:/opt/airflow
       - ./airflow/dags:/opt/airflow/dags
       # Lets DockerOperator start sibling containers. The socket is root:root 660 and the
       # airflow user's primary group is 0 (root), so no extra permissions are needed.
@@ -150,3 +152,4 @@ services:
 volumes:
   rustfs_data:
   rabbitmq_data:
+  airflow_data:
