@@ -1,5 +1,7 @@
 import os
 
+from datetime import date
+
 import duckdb
 import pandas as pd
 import plotly.express as px
@@ -32,16 +34,35 @@ df_all = load_features()
 
 # Sidebar filters
 st.sidebar.header("Filters")
+
+# Gold keeps the full history (back to 2015 for amended old reports); default to 2026 so the
+# time-based charts stay readable
+DEFAULT_START = date(2026, 1, 1)
+first_day = df_all["crash_date"].min().date()
+last_day = max(date.today(), df_all["crash_date"].max().date())
+picked = st.sidebar.date_input(
+    "Crash date range", value=(max(DEFAULT_START, first_day), last_day),
+    min_value=first_day, max_value=last_day,
+)
+if len(picked) != 2:  # the picker returns one date while a range is being chosen
+    st.info("Pick an end date to apply the date range.")
+    st.stop()
+start, end = picked
+
 month_range = st.sidebar.slider("Months", 1, 12, (1, 12))
 weather_options = sorted(df_all["weather_condition"].dropna().unique())
 weather = st.sidebar.multiselect("Weather", weather_options, placeholder="All weather")
 
-df = df_all[df_all["crash_month"].between(*month_range)]
+df = df_all[df_all["crash_date"].dt.date.between(start, end)]
+df = df[df["crash_month"].between(*month_range)]
 if weather:
     df = df[df["weather_condition"].isin(weather)]
 
 st.title("Deep dive")
-st.caption(f"{len(df):,} crashes match the filters")
+st.caption(
+    f"{len(df):,} crashes match the filters. The date range defaults to Jan 1, 2026 through today; "
+    "change it in the sidebar."
+)
 
 if df.empty:
     st.warning("No crashes match these filters.")

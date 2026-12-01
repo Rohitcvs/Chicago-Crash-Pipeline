@@ -1,6 +1,9 @@
 import os
 
+from datetime import date
+
 import duckdb
+import pandas as pd
 import plotly.express as px
 import streamlit as st
 
@@ -32,15 +35,49 @@ def load(table):
 
 features = load("crash_features")
 daily = load("daily_summary")
-causes = load("cause_summary")
 
 DAYS = {1: "Sun", 2: "Mon", 3: "Tue", 4: "Wed", 5: "Thu", 6: "Fri", 7: "Sat"}
 
+# Date filter. Gold keeps the full history, including old crashes whose reports were amended
+# recently, so the default view starts in 2026 to keep the time-based charts readable.
+DEFAULT_START = date(2026, 1, 1)
+first_day = features["crash_date"].min().date()
+last_day = max(date.today(), features["crash_date"].max().date())
+total_crashes = len(features)
+
+st.sidebar.header("Filters")
+picked = st.sidebar.date_input(
+    "Crash date range", value=(max(DEFAULT_START, first_day), last_day),
+    min_value=first_day, max_value=last_day,
+)
+if len(picked) != 2:  # the picker returns one date while a range is being chosen
+    st.info("Pick an end date to apply the date range.")
+    st.stop()
+start, end = picked
+features = features[features["crash_date"].dt.date.between(start, end)]
+daily = daily[pd.to_datetime(daily["day"]).dt.date.between(start, end)]
+
+# Cause stats come from the filtered crashes: Gold's cause_summary covers all dates and can't be
+# filtered after the fact. Same definition: injury rate = share of crashes with an injury.
+causes = (
+    features.groupby("prim_contributory_cause")
+    .agg(crashes=("has_injury", "size"), injury_rate_pct=("has_injury", "mean"))
+    .reset_index()
+    .rename(columns={"prim_contributory_cause": "cause"})
+    .sort_values("crashes", ascending=False)
+)
+causes["injury_rate_pct"] = (causes["injury_rate_pct"] * 100).round(1)
+
 st.title("Chicago Traffic Crashes")
 st.caption(
-    f"{len(features):,} crashes from {features['crash_date'].min():%b %d, %Y} "
-    f"to {features['crash_date'].max():%b %d, %Y}, from the medallion pipeline's Gold layer"
+    f"{len(features):,} crashes from {start:%b %d, %Y} to {end:%b %d, %Y}. The date range defaults "
+    f"to Jan 1, 2026 through today; change it in the sidebar. Gold holds {total_crashes:,} crashes "
+    f"in total, back to {first_day:%b %Y}."
 )
+
+if features.empty:
+    st.warning("No crashes in this date range.")
+    st.stop()
 
 # KPI row
 c1, c2, c3, c4 = st.columns(4)
@@ -118,6 +155,7 @@ with right:
     )
 
 # 8. Map
-st.subheader("Where crashes happen (10,000-crash sample)")
-points = features.dropna(subset=["latitude", "longitude"]).sample(10000, random_state=42)
+located = features.dropna(subset=["latitude", "longitude"])
+points = located.sample(min(10000, len(located)), random_state=42)
+st.subheader(f"Where crashes happen ({len(points):,}-crash sample)")
 st.map(points, latitude="latitude", longitude="longitude", size=20)
