@@ -111,6 +111,8 @@ with open("ml/metrics.json", "w") as f:
         "results": results,
         "train_rows": len(train),
         "test_rows": len(test),
+        # Share of test crashes with an injury = the average precision of random guessing
+        "test_positive_rate": round(float(y_test.mean()), 3),
         "importance": importance.round(4).to_dict(orient="records"),
     }, f, indent=2)
 print("\nSaved ml/injury_model.joblib and ml/metrics.json")

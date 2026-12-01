@@ -102,8 +102,11 @@ best = metrics["best_model"]
 c1, c2, c3 = st.columns(3)
 c1.metric("Best model", best)
 c2.metric("ROC AUC", f"{metrics['results'][best]['roc_auc']:.3f}")
+# Random guessing scores the test set's injury rate; older metrics files don't record it
+baseline = metrics.get("test_positive_rate")
 c3.metric("Average precision", f"{metrics['results'][best]['avg_precision']:.3f}",
-          help="Random guessing would score about 0.17")
+          help=f"Random guessing would score about {baseline:.3f}" if baseline is not None
+          else "Random guessing would score about the test set's injury rate")
 
 left, right = st.columns(2)
 
