@@ -110,6 +110,14 @@ services:
       create-buckets:
         condition: service_completed_successfully
 
+  check-gold:
+    <<: *python
+    profiles: ["jobs"]
+    command: python quality/check_gold.py
+    depends_on:
+      create-buckets:
+        condition: service_completed_successfully
+
   trainer:
     <<: *python
     profiles: ["jobs"]

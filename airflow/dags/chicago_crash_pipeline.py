@@ -1,7 +1,7 @@
 """
 Chicago crash pipeline: daily orchestration of the batch jobs.
 
-    extract >> wait_for_transformer >> build_gold >> train_model
+    extract >> wait_for_transformer >> build_gold >> check_gold >> train_model
 
 - extract: runs the Go extractor in incremental mode. It loads only records changed since the
   last successful run (tracked by a watermark in the Bronze bucket), saves them to Bronze and
@@ -9,7 +9,10 @@ Chicago crash pipeline: daily orchestration of the batch jobs.
 - wait_for_transformer: the always-on transformer service turns Bronze files into Silver
   Parquet. This sensor waits until the queue is drained (nothing waiting or in progress).
 - build_gold: rebuilds the Gold tables from all of Silver with DuckDB.
-- train_model: retrains the injury model and uploads it to s3://models/injury_model/.
+- check_gold: data quality checks on Gold (row count, unique ids, valid ranges, freshness).
+  Any failure stops the run before the model is retrained on bad data.
+- train_model: retrains the injury model, saves a version and promotes it to
+  s3://models/injury_model/latest/ only if it passes the validation gate.
 
 Every task runs in its own container from the project's images, on the Compose network,
 so Airflow only schedules and monitors the work and needs none of the pipeline's libraries.
@@ -84,6 +87,16 @@ with DAG(
         **docker_defaults,
     )
 
+    # Audit Gold before anything downstream uses it; a failing check stops the run here
+    check_gold = DockerOperator(
+        task_id="check_gold",
+        image="crash-python",
+        command="python quality/check_gold.py",
+        environment={"S3_ENDPOINT": S3_ENDPOINT},
+        retries=0,  # a failed data check is deterministic; retrying in 5 minutes won't change it
+        **docker_defaults,
+    )
+
     train_model = DockerOperator(
         task_id="train_model",
         image="crash-python",
@@ -92,4 +105,4 @@ with DAG(
         **docker_defaults,
     )
 
-    extract >> wait_for_transformer() >> build_gold >> train_model
+    extract >> wait_for_transformer() >> build_gold >> check_gold >> train_model

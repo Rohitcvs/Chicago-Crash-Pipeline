@@ -11,4 +11,5 @@ RUN python -c "import duckdb; duckdb.sql('INSTALL httpfs')"
 COPY transformer transformer
 COPY gold gold
 COPY ml ml
+COPY quality quality
 COPY dashboard dashboard
