@@ -176,25 +176,52 @@ func (p *pipeline) runFull(startPage int) error {
 	return nil
 }
 
+// bufferedPage is a fetched page waiting to be published.
+type bufferedPage struct {
+	page  int
+	body  []byte
+	count int
+}
+
 // runIncremental loads only records changed since the watermark, then advances it.
-func (p *pipeline) runIncremental(since string) error {
+func (p *pipeline) runIncremental(since string, lookback time.Duration) error {
 	wm, found, err := p.readWatermark()
 	if err != nil {
 		// A real error (network, permissions) must not silently fall back to -since
 		return fmt.Errorf("could not read watermark: %w", err)
 	}
-	from := wm.LastUpdatedAt
+
+	var from string       // lower bound sent to the API
+	var wmTime time.Time  // records after this are genuinely new
+	maxUpdated := since   // becomes the next watermark
+	var maxTime time.Time // never lets the watermark move backwards
 	if !found {
 		from = since
 		fmt.Printf("No watermark at s3://%s/%s yet, starting from -since %s\n", bronzeBucket, watermarkKey, since)
 	} else {
-		fmt.Printf("Watermark: loading records updated after %s\n", from)
+		wmTime, err = time.Parse(time.RFC3339Nano, wm.LastUpdatedAt)
+		if err != nil {
+			return fmt.Errorf("watermark %q is not a valid timestamp: %w", wm.LastUpdatedAt, err)
+		}
+		maxUpdated, maxTime = wm.LastUpdatedAt, wmTime
+		// Lookback: re-read a short window before the watermark. A record can become visible in
+		// the API after a run has already moved past its :updated_at (for example, the end of a
+		// large batch still being written while we read), and a strict "> watermark" filter would
+		// skip it forever. Re-read rows are harmless: Gold keeps one row per crash_record_id, and
+		// identical versions simply tie.
+		from = wmTime.Add(-lookback).UTC().Format("2006-01-02T15:04:05.000Z")
+		fmt.Printf("Watermark: %s. Reading records updated after %s (%s lookback)\n", wm.LastUpdatedAt, from, lookback)
 	}
+
+	// Pages that contain only overlap (nothing newer than the watermark) are held back, so a run
+	// with no genuinely new records publishes nothing. Once a new record appears, everything
+	// buffered is published with it.
+	var pending []bufferedPage
+	seenNew := !found
+	total, newCount := 0, 0
 
 	// Sorting by :updated_at with :id as a tie-breaker gives a stable order for offset paging.
 	// The tie-breaker matters: the city updates records in batches that share one timestamp.
-	maxUpdated, maxTime := from, time.Time{}
-	total := 0
 	for page, offset := 1, 0; ; page, offset = page+1, offset+pageSize {
 		query := url.Values{
 			"$select": {":*, *"},
@@ -210,15 +237,29 @@ func (p *pipeline) runIncremental(since string) error {
 			return fmt.Errorf("page %d failed: %w (watermark not moved, safe to re-run)", page, err)
 		}
 		if len(records) > 0 {
-			if err := p.savePage(page, body, len(records)); err != nil {
-				return fmt.Errorf("%w (watermark not moved, safe to re-run)", err)
-			}
 			total += len(records)
 			for _, r := range records {
 				s, _ := r[":updated_at"].(string)
-				if t, err := time.Parse(time.RFC3339Nano, s); err == nil && t.After(maxTime) {
+				t, err := time.Parse(time.RFC3339Nano, s)
+				if err != nil {
+					continue
+				}
+				if !found || t.After(wmTime) {
+					newCount++
+					seenNew = true
+				}
+				if t.After(maxTime) {
 					maxTime, maxUpdated = t, s
 				}
+			}
+			pending = append(pending, bufferedPage{page, body, len(records)})
+			if seenNew {
+				for _, bp := range pending {
+					if err := p.savePage(bp.page, bp.body, bp.count); err != nil {
+						return fmt.Errorf("%w (watermark not moved, safe to re-run)", err)
+					}
+				}
+				pending = nil
 			}
 		}
 		if len(records) < pageSize { // a short page is the last page
@@ -227,10 +268,12 @@ func (p *pipeline) runIncremental(since string) error {
 		time.Sleep(1 * time.Second) // be polite to the city's API
 	}
 
-	if total == 0 {
-		fmt.Printf("No new or updated records since %s. Nothing published, watermark unchanged.\n", from)
+	if newCount == 0 {
+		fmt.Printf("No new or updated records since %s (re-read %d in the lookback window). "+
+			"Nothing published, watermark unchanged.\n", maxUpdated, total)
 		return nil
 	}
+	fmt.Printf("%d new or updated records, plus %d re-read from the lookback window\n", newCount, total-newCount)
 
 	// Only now, with every page saved and announced, is it safe to move the watermark.
 	// If anything above failed, the next run re-reads the same window; Gold's dedupe by
@@ -293,6 +336,8 @@ func run() error {
 	startPage := flag.Int("start", 1, "full mode: page number to start from")
 	since := flag.String("since", time.Now().UTC().AddDate(0, 0, -7).Format("2006-01-02T15:04:05"),
 		"incremental mode: start point used only when no watermark exists yet")
+	lookback := flag.Duration("lookback", 10*time.Minute,
+		"incremental mode: re-read this window before the watermark to catch late-visible records")
 	flag.Parse()
 
 	if *mode != "full" && *mode != "incremental" {
@@ -341,7 +386,10 @@ func run() error {
 	if *mode == "full" {
 		return p.runFull(*startPage)
 	}
-	return p.runIncremental(sinceTS)
+	if *lookback < 0 {
+		return fmt.Errorf("invalid -lookback %s (must not be negative)", *lookback)
+	}
+	return p.runIncremental(sinceTS, *lookback)
 }
 
 func main() {
