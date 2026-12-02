@@ -13,17 +13,19 @@ flowchart LR
     BR --> TR
     TR -->|cleaned Parquet| SI[(Silver bucket)]
     SI --> DK[DuckDB]
-    DK --> GO[(Gold tables)]
-    GO --> DB[Streamlit dashboard]
-    GO --> QC{Quality checks}
-    QC -->|pass| ML[ML training]
+    DK -->|write| RUN[(Gold run folder<br/>runs/run_id)]
+    RUN --> QC{Quality checks}
+    QC -->|pass| PUB[[_current.json<br/>pointer]]
+    PUB -->|read| DB[Streamlit dashboard]
+    PUB -->|read| ML[ML training]
     ML -->|gate passed| MO[(Models bucket)]
     MO --> DB
     AF{{Airflow DAG<br/>daily}} -.->|1. extract| EX
     AF -.->|2. wait for queue| Q
     AF -.->|3. build Gold| DK
     AF -.->|4. check Gold| QC
-    AF -.->|5. train| ML
+    AF -.->|5. publish| PUB
+    AF -.->|6. train| ML
 ```
 
 Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches.
@@ -34,7 +36,7 @@ Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches
 
   Each raw page is saved to the `bronze` bucket, and a persistent message with its key is published to the `bronze_files` queue.
 - **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, removes duplicates, and treats 0/0 coordinates as missing. Rows that fail validation (missing ID or date, non-numeric values, impossible values) are moved to a quarantine area with a reason instead of being dropped. It also keeps the source's last-updated time as `source_updated_at`. The result is written as Parquet to `silver`.
-- **Gold (DuckDB):** reads all Silver Parquet directly over S3, keeps the most recently updated version of each `crash_record_id`, and writes three tables to `gold`:
+- **Gold (DuckDB, write -> audit -> publish):** reads all Silver Parquet directly over S3 and keeps the most recently updated version of each `crash_record_id`. It writes three tables into a new run folder, `s3://gold/runs/<run_id>/`, which nothing reads yet. The quality checks audit that folder, and only then is it published by updating the pointer `s3://gold/_current.json`, which every reader follows. The three tables:
   - `crash_features`: one row per crash with engineered features (`is_weekend`, `is_night`, `has_injury`)
   - `daily_summary`: crashes, injuries and fatalities per day
   - `cause_summary`: crash count and injury rate per primary cause
@@ -80,10 +82,14 @@ Run the pipeline:
 ```bash
 docker compose up -d --build        # storage, queue, buckets, transformer, dashboard
 docker compose run --rm extractor -mode full   # initial backfill: newest 100K crashes into Bronze
-docker compose run --rm gold                   # build the Gold tables
-docker compose run --rm check-gold             # run the data quality checks on Gold
-docker compose run --rm trainer                # train, save a version, promote it if it passes the gate
+RUN=$(date -u +%Y%m%dT%H%M%SZ)                 # one id for the whole Gold run
+docker compose run --rm -e RUN_ID=$RUN gold         # write: build Gold into runs/$RUN/
+docker compose run --rm -e RUN_ID=$RUN check-gold   # audit: quality checks on that run
+docker compose run --rm -e RUN_ID=$RUN publish-gold # publish: point _current.json at it
+docker compose run --rm trainer                # train on published Gold, promote the model if it passes the gate
 ```
+
+In PowerShell, set the id with `$RUN = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")` and use `$RUN` the same way.
 
 Then open the dashboard at **http://localhost:8501**.
 
@@ -110,12 +116,12 @@ These are default local development credentials only. Do not use them in a deplo
 The `chicago_crash_pipeline` DAG runs the batch jobs daily in order:
 
 ```
-extract >> wait_for_transformer >> build_gold >> check_gold >> train_model
+extract >> wait_for_transformer >> build_gold >> check_gold >> publish_gold >> train_model
 ```
 
 - **`extract`** runs in incremental mode, so a daily run only fetches that day's new and amended records.
 - **`wait_for_transformer`** is a sensor. It polls the RabbitMQ management API every 30 seconds (for up to 30 minutes) and continues once `bronze_files` has no waiting or in-progress messages.
-- **`check_gold`** runs the data quality checks. A failure stops the run before the model is retrained.
+- **`build_gold`, `check_gold`, `publish_gold`** share one `RUN_ID` derived from the Airflow run id, so all three work on the same run folder. A failed check stops the run before anything is published or retrained, and readers keep seeing the previously published Gold.
 - **Retries:** every task retries twice, 5 minutes apart, except `check_gold`: a failed data check is deterministic, so it fails immediately.
 - **One run at a time:** only one run is active, and missed days are not backfilled.
 
@@ -149,7 +155,7 @@ This uses `airflow standalone` (all Airflow components in one container with SQL
 
 | Check | Rule |
 |---|---|
-| `row_count` | More than 0 rows, and no more than 5% fewer than the last run that passed |
+| `row_count` | More than 0 rows, and no more than 5% fewer than the currently published run |
 | `crash_id_unique_not_null` | `crash_record_id` is unique and never null |
 | `has_injury_binary` | `has_injury` is only 0 or 1 |
 | `time_parts_in_range` | Hour 0–23, day of week 1–7, month 1–12 |
@@ -157,7 +163,24 @@ This uses `airflow standalone` (all Airflow components in one container with SQL
 | `speed_limit_in_range` | `posted_speed_limit` is null or 0–99 |
 | `freshness` | The newest crash is at most 7 days old |
 
-If any check fails, the script exits with code 1, so the Airflow task fails and the model is not retrained on bad data. The row count of the last passing run is stored in `s3://gold/_state/`. It is updated only when every check passes, so one bad run can't lower the baseline for the next.
+The checks run against one unpublished run folder.
+- **Pass:** they write `checks_passed.json` into the folder, which publishing requires.
+- **Fail:** the script exits with code 1, nothing is published, and the dashboard and trainer keep reading the previous Gold.
+
+The row-count baseline is the published run's count, taken from `_current.json`. The published run is, by definition, the last Gold that passed every check. The freshness limit can be overridden with `QC_FRESHNESS_DAYS`.
+
+### Publishing, rollback and retention
+
+```bash
+docker compose run --rm publish-gold python gold/publish_gold.py --list                 # runs, row counts, current/previous
+docker compose run --rm publish-gold python gold/publish_gold.py --rollback-to <run_id> # re-publish an earlier audited run
+```
+
+- **Publishing is one write:** it rewrites `_current.json` with the run id, path, publish time, row count and check results. That single PUT of one small object is atomic for readers: they get either the old or the new pointer, never a mix. They then read files that never change once published, so the three tables always come from the same run.
+- **Rollback:** this re-publishes an earlier run, and only one that has `checks_passed.json`. The same `--rollback-to` command also rolls forward again.
+- **Retention:** the newest 7 runs are kept. The current and previous published runs are never deleted, so a rollback target always exists.
+- **Readers:** the dashboard re-reads the pointer at most every 5 minutes and caches data per run, so a new publish appears without a restart. The caption shows the data version.
+- **Data lineage:** every model version records the Gold `run_id` it was trained on.
 
 ### Quarantine
 
@@ -172,6 +195,7 @@ The tests need no Docker, network or API access. The pipeline logic lives in sma
 | `tests/test_transformer.py` | Type conversion, dedupe, 0/0 coordinates, quarantine reasons |
 | `tests/test_gold_dedupe.py` | Newest `source_updated_at` wins, legacy files without the column, one row per crash (on local Parquet files with an in-memory DuckDB) |
 | `tests/test_quality_checks.py` | A passing and a failing fixture for every quality check |
+| `tests/test_gold_wap.py` | Write -> audit -> publish with an in-memory fake S3: publish refuses unaudited runs, the pointer round-trips, a failed audit leaves the pointer unchanged, retention and rollback, row count compared with the published run |
 | `tests/test_model_registry.py` | Validation gate (promote, reject, no current model, exact-threshold boundary) and version retention |
 | `extractor/main_test.go` | API query building for both modes, watermark minus lookback, `-since` parsing, `getenv` fallback |
 
@@ -233,6 +257,10 @@ From the Gold tables (100,000 crashes, January to November 2026):
 
 - **Message queue between extract and transform:** the services are decoupled, so either can be restarted or scaled independently. The queue is durable and messages are persistent. The transformer acknowledges a message only after its Silver file is written, so a crash mid-processing leads to redelivery instead of data loss. Any resulting duplicates are removed in Gold.
 - **Medallion architecture:** raw API responses are kept untouched in Bronze, so Silver can be regenerated with new cleaning rules without calling the API again. Gold is rebuilt from all of Silver on every run.
+- **Write -> audit -> publish for Gold:**
+  - **Why:** an earlier version wrote Gold in place, so the dashboard could show a build before its checks ran, and a reader could mix tables from two builds.
+  - **How it works now:** each build goes to its own run folder, is audited there, and becomes visible only through a one-object pointer switch. Run folders are never changed once they could be published: rebuilding a run removes its audit marker, and the published run can't be rebuilt.
+  - **Payoff:** bad data never reaches readers, and rollback is just pointing back.
 - **Time-based train/test split:** the model trains on older crashes and is tested on the newest 20%. This mirrors real use (predicting future crashes) and avoids the leakage a random split would allow.
 - **Incremental loads with a watermark:**
   - **The watermark:** after each successful incremental run, the extractor saves the newest `:updated_at` it saw to `s3://bronze/_state/crashes_watermark.json`. The next run asks the API only for records updated after that point.
@@ -246,7 +274,7 @@ From the Gold tables (100,000 crashes, January to November 2026):
   - **On failure:** the live model stays in place and the trainer exits non-zero, so the Airflow task fails visibly instead of quietly serving a worse model.
 - **Resilient extraction:** each page is retried up to 5 times with increasing waits (30s, 60s, ...). Failures exit with a non-zero code so Airflow marks the task as failed. In full mode, `-start` resumes a backfill from a failed page.
 - **RustFS instead of MinIO:** in October 2025 MinIO stopped publishing free community Docker images. RustFS is an S3-compatible alternative with an official image, and the services use it through standard S3 APIs (AWS SDK for Go, boto3 and DuckDB httpfs).
-- **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose.
+- **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose. The Python services share the `common/` package. The image sets `PYTHONPATH=/app` for it, so when running a script outside Docker, set `PYTHONPATH=.` from the project root.
 - **Airflow tasks run as Docker containers:** each task uses DockerOperator to start the same image the service uses on its own. Airflow only schedules and monitors, so its image doesn't need Go, pandas or scikit-learn, and the jobs behave identically whether run by hand or by the DAG. For the same reason the model lives in an S3 bucket rather than a local folder: short-lived task containers and the dashboard can all reach it over the network.
 
 ## Project structure
@@ -264,8 +292,11 @@ Chicago-Crash-Pipeline/
 │   └── Dockerfile            # multi-stage build
 ├── transformer/
 │   └── consumer.py           # RabbitMQ consumer: Bronze -> Silver (+ quarantine)
+├── common/
+│   └── gold_store.py         # shared Gold pointer, audit marker, runs and retention helpers
 ├── gold/
-│   └── build_gold.py         # DuckDB: Silver -> Gold tables
+│   ├── build_gold.py         # write: DuckDB Silver -> a new Gold run folder
+│   └── publish_gold.py       # publish, rollback, list runs
 ├── quality/
 │   └── check_gold.py         # data quality checks on Gold
 ├── ml/
@@ -288,4 +319,3 @@ Chicago-Crash-Pipeline/
 
 - **More data:** join the related People and Vehicles datasets for richer features (age, safety equipment, vehicle type).
 - **Bronze replay:** add a script that re-publishes Bronze keys to rebuild Silver.
-- **Full write-audit-publish:** build Gold into a staging location and publish it only after the checks pass. Today the checks stop model training, but the dashboard reads Gold as soon as it's written.
