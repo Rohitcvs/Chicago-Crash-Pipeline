@@ -18,6 +18,7 @@ from sklearn.metrics import average_precision_score, classification_report, roc_
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from common.gold_store import current_gold, table_uri
 from model_registry import gate_failures, versions_to_delete
 
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
@@ -30,7 +31,8 @@ KEEP_VERSIONS = 30   # versions kept under versions/ (the one latest/ came from 
 MODEL_BUCKET = "models"
 MODEL_PREFIX = "injury_model"  # versions/<UTC timestamp>/ for every run, latest/ for the live model
 
-# 1. Load the Gold feature table from RustFS
+# 1. Load the published Gold feature table (via the _current.json pointer, never a run folder directly)
+gold = current_gold()
 con = duckdb.connect()
 con.execute("INSTALL httpfs; LOAD httpfs;")
 con.execute(f"""
@@ -40,8 +42,8 @@ con.execute(f"""
         USE_SSL false, REGION 'us-east-1'
     );
 """)
-df = con.execute("SELECT * FROM read_parquet('s3://gold/crash_features.parquet')").df()
-print(f"Loaded {len(df):,} crashes, {df['has_injury'].mean():.1%} with injuries")
+df = con.execute(f"SELECT * FROM read_parquet('{table_uri(gold['path'], 'crash_features')}')").df()
+print(f"Loaded {len(df):,} crashes from Gold run {gold['run_id']}, {df['has_injury'].mean():.1%} with injuries")
 
 NUMERIC = ["crash_hour", "crash_day_of_week", "crash_month", "is_weekend",
            "is_night", "posted_speed_limit", "num_units"]
@@ -122,6 +124,9 @@ print(importance.head(8).to_string(index=False))
 version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 metrics = {
     "version": version,
+    # Data lineage: the exact Gold run this model was trained on
+    "gold_run_id": gold["run_id"],
+    "gold_published_at": gold["published_at"],
     "best_model": best_name,
     "results": results,
     "train_rows": len(train),

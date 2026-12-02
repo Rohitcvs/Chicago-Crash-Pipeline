@@ -11,6 +11,8 @@ import streamlit as st
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from common.gold_store import NoPublishedGold, current_gold, describe_version, table_uri
+
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
 st.set_page_config(page_title="Injury Model", layout="wide")
@@ -51,9 +53,16 @@ def load_metrics():
     return json.loads(obj["Body"].read())
 
 
-@st.cache_data
-def load_options():
-    """Most common values for each dropdown, from the Gold feature table."""
+# Re-read the _current.json pointer at most every 5 minutes, so a new publish shows up without a restart
+@st.cache_data(ttl=300)
+def published_gold():
+    return current_gold()
+
+
+# Keyed by the run's path: a new publish is a new cache entry. max_entries limits memory use.
+@st.cache_data(max_entries=6)
+def load_options(path):
+    """Most common values for each dropdown, from the published Gold feature table."""
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
     con.execute(f"""
@@ -63,7 +72,7 @@ def load_options():
             USE_SSL false, REGION 'us-east-1'
         );
     """)
-    df = con.execute("SELECT * FROM read_parquet('s3://gold/crash_features.parquet')").df()
+    df = con.execute(f"SELECT * FROM read_parquet('{table_uri(path, 'crash_features')}')").df()
     options = {}
     for col in CATEGORICAL:
         options[col] = df[col].fillna("MISSING").value_counts().head(15).index.tolist()
@@ -89,12 +98,21 @@ except ClientError as e:
         "Run the trainer first: `docker compose run --rm trainer`"
     )
     st.stop()
-options = load_options()
+try:
+    gold = published_gold()
+except NoPublishedGold:
+    st.title("Injury prediction model")
+    st.info("No Gold data has been published yet. Run the pipeline (build, check and publish Gold) first.")
+    st.stop()
+
+options = load_options(gold["path"])
 
 st.title("Injury prediction model")
 st.caption(
     f"Predicts whether a crash involves an injury. Trained on {metrics['train_rows']:,} older crashes, "
-    f"tested on the {metrics['test_rows']:,} most recent ones."
+    f"tested on the {metrics['test_rows']:,} most recent ones. "
+    f"Model trained on data version {metrics.get('gold_run_id', 'unknown (trained before lineage was recorded)')}; "
+    f"dropdown options from {describe_version(gold)[0].lower() + describe_version(gold)[1:]}."
 )
 
 # Model scores

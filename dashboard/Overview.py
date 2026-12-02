@@ -6,6 +6,8 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from common.gold_store import NoPublishedGold, current_gold, describe_version, table_uri
+
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
 st.set_page_config(page_title="Chicago Crash Dashboard", layout="wide")
@@ -25,15 +27,28 @@ def get_connection():
     return con
 
 
-@st.cache_data
-def load(table):
-    return get_connection().execute(
-        f"SELECT * FROM read_parquet('s3://gold/{table}.parquet')"
-    ).df()
+# Re-read the _current.json pointer at most every 5 minutes, so a new publish shows up without a restart
+@st.cache_data(ttl=300)
+def published_gold():
+    return current_gold()
 
 
-features = load("crash_features")
-daily = load("daily_summary")
+# Keyed by the run's path: a new publish is a new cache entry, so tables from two Gold versions
+# are never mixed. max_entries stops old versions piling up in memory.
+@st.cache_data(max_entries=6)
+def load(path, table):
+    return get_connection().execute(f"SELECT * FROM read_parquet('{table_uri(path, table)}')").df()
+
+
+try:
+    gold = published_gold()
+except NoPublishedGold:
+    st.title("Chicago Traffic Crashes")
+    st.info("No Gold data has been published yet. Run the pipeline (build, check and publish Gold) first.")
+    st.stop()
+
+features = load(gold["path"], "crash_features")
+daily = load(gold["path"], "daily_summary")
 
 DAYS = {1: "Sun", 2: "Mon", 3: "Tue", 4: "Wed", 5: "Thu", 6: "Fri", 7: "Sat"}
 
@@ -71,7 +86,7 @@ st.title("Chicago Traffic Crashes")
 st.caption(
     f"{len(features):,} crashes from {start:%b %d, %Y} to {end:%b %d, %Y}. The date range defaults "
     f"to Jan 1, 2026 through today; change it in the sidebar. Gold holds {total_crashes:,} crashes "
-    f"in total, back to {first_day:%b %Y}."
+    f"in total, back to {first_day:%b %Y}. {describe_version(gold)}."
 )
 
 if features.empty:

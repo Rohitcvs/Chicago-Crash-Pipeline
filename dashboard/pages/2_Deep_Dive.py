@@ -6,13 +6,22 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from common.gold_store import NoPublishedGold, current_gold, describe_version, table_uri
+
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
 st.set_page_config(page_title="Deep Dive", layout="wide")
 
 
-@st.cache_data
-def load_features():
+# Re-read the _current.json pointer at most every 5 minutes, so a new publish shows up without a restart
+@st.cache_data(ttl=300)
+def published_gold():
+    return current_gold()
+
+
+# Keyed by the run's path: a new publish is a new cache entry. max_entries limits memory use.
+@st.cache_data(max_entries=6)
+def load_features(path):
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
     con.execute(f"""
@@ -22,14 +31,21 @@ def load_features():
             USE_SSL false, REGION 'us-east-1'
         );
     """)
-    return con.execute("SELECT * FROM read_parquet('s3://gold/crash_features.parquet')").df()
+    return con.execute(f"SELECT * FROM read_parquet('{table_uri(path, 'crash_features')}')").df()
 
 
 DAYS = {1: "Sun", 2: "Mon", 3: "Tue", 4: "Wed", 5: "Thu", 6: "Fri", 7: "Sat"}
 MONTHS = {1: "Jan", 2: "Feb", 3: "Mar", 4: "Apr", 5: "May", 6: "Jun",
           7: "Jul", 8: "Aug", 9: "Sep", 10: "Oct", 11: "Nov", 12: "Dec"}
 
-df_all = load_features()
+try:
+    gold = published_gold()
+except NoPublishedGold:
+    st.title("Deep dive")
+    st.info("No Gold data has been published yet. Run the pipeline (build, check and publish Gold) first.")
+    st.stop()
+
+df_all = load_features(gold["path"])
 
 # Sidebar filters
 st.sidebar.header("Filters")
@@ -60,7 +76,7 @@ if weather:
 st.title("Deep dive")
 st.caption(
     f"{len(df):,} crashes match the filters. The date range defaults to Jan 1, 2026 through today; "
-    "change it in the sidebar."
+    f"change it in the sidebar. {describe_version(gold)}."
 )
 
 if df.empty:
