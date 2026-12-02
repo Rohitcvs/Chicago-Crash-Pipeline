@@ -1,6 +1,9 @@
 import os
+import sys
 
 import duckdb
+
+from common import gold_store
 
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
@@ -40,6 +43,19 @@ def create_crashes_table(con, source=SILVER_GLOB):
 
 
 def main():
+    # Write step of write -> audit -> publish: everything goes into a new run folder that no reader
+    # looks at. check_gold audits it, and only publish_gold makes it visible (via _current.json).
+    run_id = gold_store.make_run_id(os.getenv("RUN_ID"))
+    out = gold_store.run_path(run_id)
+    published = gold_store.published_or_none()
+    if published and published["run_id"] == run_id:
+        sys.exit(f"Refusing to rebuild run {run_id}: it is published, and published data never changes in place")
+    if gold_store.read_marker(run_id):
+        # Rebuilding an audited run changes its data, so its old audit no longer applies
+        gold_store.delete_marker(run_id)
+        print(f"Run {run_id} was audited before; removed its {gold_store.MARKER_NAME} (run check_gold again)")
+    print(f"Building Gold run {run_id} -> {out}")
+
     # Gold is a full rebuild from all of Silver on every run: simple and always consistent, and at
     # this scale (~100K rows) it takes seconds. Much larger data would call for an incremental MERGE.
     con = duckdb.connect()
@@ -63,7 +79,7 @@ def main():
     print(f"Unique crashes in silver: {total}")
 
     # Gold table 1: ML feature table
-    con.execute("""
+    con.execute(f"""
         COPY (
             SELECT
                 crash_record_id,
@@ -87,12 +103,12 @@ def main():
                 longitude,
                 CASE WHEN injuries_total > 0 THEN 1 ELSE 0 END AS has_injury
             FROM crashes
-        ) TO 's3://gold/crash_features.parquet' (FORMAT parquet);
+        ) TO '{gold_store.table_uri(out, "crash_features")}' (FORMAT parquet);
     """)
-    print("Wrote gold/crash_features.parquet")
+    print(f"Wrote {gold_store.table_uri(out, 'crash_features')}")
 
     # Gold table 2: daily summary
-    con.execute("""
+    con.execute(f"""
         COPY (
             SELECT
                 CAST(crash_date AS DATE)          AS day,
@@ -102,12 +118,12 @@ def main():
             FROM crashes
             GROUP BY day
             ORDER BY day
-        ) TO 's3://gold/daily_summary.parquet' (FORMAT parquet);
+        ) TO '{gold_store.table_uri(out, "daily_summary")}' (FORMAT parquet);
     """)
-    print("Wrote gold/daily_summary.parquet")
+    print(f"Wrote {gold_store.table_uri(out, 'daily_summary')}")
 
     # Gold table 3: summary by primary cause
-    con.execute("""
+    con.execute(f"""
         COPY (
             SELECT
                 prim_contributory_cause                                AS cause,
@@ -117,15 +133,17 @@ def main():
             FROM crashes
             GROUP BY cause
             ORDER BY crashes DESC
-        ) TO 's3://gold/cause_summary.parquet' (FORMAT parquet);
+        ) TO '{gold_store.table_uri(out, "cause_summary")}' (FORMAT parquet);
     """)
-    print("Wrote gold/cause_summary.parquet")
+    print(f"Wrote {gold_store.table_uri(out, 'cause_summary')}")
 
     # Quick peek
     print("\nTop 5 causes:")
-    print(con.execute("""
-        SELECT * FROM read_parquet('s3://gold/cause_summary.parquet') LIMIT 5
+    print(con.execute(f"""
+        SELECT * FROM read_parquet('{gold_store.table_uri(out, "cause_summary")}') LIMIT 5
     """).df().to_string(index=False))
+
+    print(f"\nRun {run_id} is written but NOT published. Next: check_gold, then publish_gold, with RUN_ID={run_id}")
 
 
 if __name__ == "__main__":

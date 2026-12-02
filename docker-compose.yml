@@ -110,10 +110,22 @@ services:
       create-buckets:
         condition: service_completed_successfully
 
+  # Write -> audit -> publish by hand: pass the same RUN_ID to all three, e.g.
+  #   docker compose run --rm -e RUN_ID=manual-20261202 gold
+  #   docker compose run --rm -e RUN_ID=manual-20261202 check-gold
+  #   docker compose run --rm -e RUN_ID=manual-20261202 publish-gold
   check-gold:
     <<: *python
     profiles: ["jobs"]
     command: python quality/check_gold.py
+    depends_on:
+      create-buckets:
+        condition: service_completed_successfully
+
+  publish-gold:
+    <<: *python
+    profiles: ["jobs"]
+    command: python gold/publish_gold.py  # also: --list, --rollback-to <run_id>
     depends_on:
       create-buckets:
         condition: service_completed_successfully

@@ -1,26 +1,27 @@
-"""Audit the Gold tables before anything downstream uses them.
+"""Audit step of write -> audit -> publish for Gold.
 
-The DAG runs this between build_gold and train_model (write -> audit -> publish): if any check
-fails, the script exits 1, the Airflow task fails and the model is not retrained on bad data.
+Runs every check against one unpublished run folder (runs/<run_id>/). If all pass, it writes
+checks_passed.json into the folder, which publish_gold requires. If any fail, it prints the
+table, removes any old marker and exits 1. It never changes what readers see (_current.json).
+
+Usage: RUN_ID=<run_id> python quality/check_gold.py   (or --run-id <run_id>)
 """
-import json
+import argparse
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 
-import boto3
 import duckdb
-from botocore.config import Config
 
-MAX_ROW_DROP = 0.05            # fail if the row count falls more than 5% below the last good run
-FRESHNESS_DAYS = 7             # fail if the newest crash is older than this
+from common import gold_store
+
+MAX_ROW_DROP = 0.05            # fail if the row count falls more than 5% below the published run
+# fail if the newest crash is older than this; QC_FRESHNESS_DAYS overrides it without a code change
+FRESHNESS_DAYS = int(os.getenv("QC_FRESHNESS_DAYS", "7"))
 CHICAGO_LAT = (41.6, 42.1)     # generous bounding box around the city limits
 CHICAGO_LON = (-88.0, -87.5)
 SPEED_LIMIT_RANGE = (0, 99)
-
-GOLD_BUCKET = "gold"
-STATE_KEY = "_state/crash_features_count.json"  # row count of the last run that passed every check
 
 
 @dataclass
@@ -43,10 +44,10 @@ def check_row_count(con, previous_count):
     if n == 0:
         return CheckResult("row_count", False, "crash_features is empty")
     if previous_count is None:
-        return CheckResult("row_count", True, f"{n:,} rows (no previous run to compare)")
+        return CheckResult("row_count", True, f"{n:,} rows (nothing published yet, comparison skipped)")
     floor = previous_count * (1 - MAX_ROW_DROP)
     passed = n >= floor
-    detail = f"{n:,} rows vs {previous_count:,} last run"
+    detail = f"{n:,} rows vs {previous_count:,} in the published run"
     if not passed:
         detail += f" (more than {MAX_ROW_DROP:.0%} drop, minimum {floor:,.0f})"
     return CheckResult("row_count", passed, detail)
@@ -129,7 +130,39 @@ def format_results(results):
     return "\n".join(lines)
 
 
+def audit_run(con, run_id, now, s3=None):
+    """Audit one run whose crash_features is already loaded as a table/view in `con`.
+
+    The row-count baseline is the currently published run: it is, by definition, the last Gold that
+    passed every check. Returns (results, passed, published_pointer_or_None).
+    Never writes the pointer: publishing is a separate, explicit step.
+    """
+    published = gold_store.published_or_none(s3)
+    previous_count = published["row_count"] if published else None
+    results = run_checks(con, previous_count, now)
+    passed = all(r.passed for r in results)
+    if passed:
+        gold_store.write_marker(run_id, {
+            "run_id": run_id,
+            "checked_at": now.isoformat(timespec="seconds") + "Z",
+            "row_count": con.execute("SELECT COUNT(*) FROM crash_features").fetchone()[0],
+            "compared_with_run_id": published["run_id"] if published else None,
+            "checks": [asdict(r) for r in results],
+        }, s3)
+    else:
+        # A run that fails now must not stay publishable on the strength of an older audit
+        gold_store.delete_marker(run_id, s3)
+    return results, passed, published
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Audit one Gold run folder")
+    parser.add_argument("--run-id", default=os.getenv("RUN_ID"), help="run to audit (default: $RUN_ID)")
+    args = parser.parse_args()
+    if not args.run_id:
+        sys.exit("check_gold needs the run to audit: set RUN_ID or pass --run-id")
+    run_id = gold_store.make_run_id(args.run_id)
+
     endpoint = os.getenv("S3_ENDPOINT", "http://localhost:9000")
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
@@ -140,34 +173,26 @@ def main():
             USE_SSL false, REGION 'us-east-1'
         );
     """)
-    con.execute(f"CREATE VIEW crash_features AS SELECT * FROM read_parquet('s3://{GOLD_BUCKET}/crash_features.parquet')")
-
-    s3 = boto3.client(
-        "s3", endpoint_url=endpoint, aws_access_key_id="rustfsadmin", aws_secret_access_key="rustfsadmin",
-        region_name="us-east-1",
-        config=Config(s3={"addressing_style": "path"}, request_checksum_calculation="when_required",
-                      response_checksum_validation="when_required"),
-    )
+    source = gold_store.table_uri(gold_store.run_path(run_id), "crash_features")
     try:
-        state = json.loads(s3.get_object(Bucket=GOLD_BUCKET, Key=STATE_KEY)["Body"].read())
-        previous_count = state["row_count"]
-    except s3.exceptions.NoSuchKey:
-        previous_count = None
+        con.execute(f"CREATE TABLE crash_features AS SELECT * FROM read_parquet('{source}')")
+    except duckdb.Error as e:
+        sys.exit(f"Can't read {source}: {e}. Was build_gold run with RUN_ID={run_id}?")
 
+    print(f"Auditing Gold run {run_id} ({gold_store.run_path(run_id)})")
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    results = run_checks(con, previous_count, now)
+    results, passed, published = audit_run(con, run_id, now)
+    if published is None:
+        print("Nothing is published yet, so the row-count comparison is skipped")
     print(format_results(results))
 
-    failed = [r.name for r in results if not r.passed]
-    if failed:
-        print(f"\n{len(failed)} of {len(results)} checks FAILED: {', '.join(failed)}. Stopping the pipeline.")
+    if not passed:
+        failed = [r.name for r in results if not r.passed]
+        print(f"\n{len(failed)} of {len(results)} checks FAILED: {', '.join(failed)}. "
+              f"Run {run_id} will not be published; the published Gold is unchanged.")
         sys.exit(1)
-
-    # Only a fully passing run becomes the baseline for the next row-count comparison
-    count = con.execute("SELECT COUNT(*) FROM crash_features").fetchone()[0]
-    s3.put_object(Bucket=GOLD_BUCKET, Key=STATE_KEY,
-                  Body=json.dumps({"row_count": count, "checked_at": now.isoformat() + "Z"}).encode())
-    print(f"\nAll {len(results)} checks passed. Saved row count {count:,} to s3://{GOLD_BUCKET}/{STATE_KEY}")
+    print(f"\nAll {len(results)} checks passed. Wrote {gold_store.MARKER_NAME} to {gold_store.run_path(run_id)}. "
+          f"Next: publish_gold with RUN_ID={run_id}")
 
 
 if __name__ == "__main__":
