@@ -1,6 +1,8 @@
 FROM python:3.12-slim
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1
+# Lets every script import the shared common/ package (python gold/build_gold.py etc.)
+ENV PYTHONPATH=/app
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -8,6 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Pre-download DuckDB's S3 extension so containers don't fetch it on every start
 RUN python -c "import duckdb; duckdb.sql('INSTALL httpfs')"
 
+COPY common common
 COPY transformer transformer
 COPY gold gold
 COPY ml ml
