@@ -28,6 +28,19 @@ def apply_retention(s3=None, keep=KEEP_RUNS):
     return doomed
 
 
+def rollback_message(target_id, current_id, runs):
+    """How to describe a --rollback-to: forward or back depends on build times, not names.
+
+    `runs` is gold_store.list_runs() output. If either build time is unknown (or they tie), say
+    "Switched" rather than guess.
+    """
+    built = {r["run_id"]: r["built_at"] for r in runs}
+    target, current = built.get(target_id), built.get(current_id)
+    if target is None or current is None or target == current:
+        return f"Switched published run to {target_id}"
+    return f"Rolled {'forward' if target > current else 'back'} to {target_id}"
+
+
 def format_runs(s3=None):
     pointer = gold_store.published_or_none(s3) or {}
     rows = []
@@ -68,8 +81,11 @@ def main():
     except gold_store.RunNotAudited as e:
         sys.exit(f"Refusing to {action}: {e}")
 
-    print(f"{'Rolled back' if action == 'rollback' else 'Published'} Gold run {run_id} "
-          f"({pointer['row_count']:,} rows) -> s3://{gold_store.GOLD_BUCKET}/{gold_store.POINTER_KEY}")
+    if action == "rollback":
+        headline = rollback_message(run_id, before["run_id"] if before else None, gold_store.list_runs())
+    else:
+        headline = f"Published Gold run {run_id}"
+    print(f"{headline} ({pointer['row_count']:,} rows) -> s3://{gold_store.GOLD_BUCKET}/{gold_store.POINTER_KEY}")
     print(f"Previously published: {before['run_id'] if before else 'nothing'}")
     apply_retention()
 

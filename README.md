@@ -93,14 +93,14 @@ In PowerShell, set the id with `$RUN = (Get-Date).ToUniversalTime().ToString("yy
 
 Then open the dashboard at **http://localhost:8501**.
 
-To pick up new and amended crashes later, run the extractor without flags (incremental is the default), then `gold` again:
+To pick up new and amended crashes later, run the extractor without flags (incremental is the default), then repeat the three Gold steps with a new `RUN` id:
 
 ```bash
 docker compose run --rm extractor   # only records changed since the last run
 ```
 
 Notes:
-- **Wait before building Gold:** the transformer processes files as they arrive. Run `docker compose logs -f transformer` to watch it finish every page, then run `gold`.
+- **Wait before building Gold:** the transformer processes files as they arrive. Run `docker compose logs -f transformer` to watch it finish every page, then build Gold.
 - **Resuming a failed backfill:** if a full run fails partway, resume from the failed page, e.g. `docker compose run --rm extractor -mode full -start 4`. A failed incremental run needs no flag, because it simply starts again from the same watermark.
 - **First incremental run:** with no watermark yet, it starts from `-since` (default: 7 days ago), e.g. `-since 2026-11-29`. Records already loaded by the backfill are deduplicated in Gold.
 
@@ -110,6 +110,33 @@ Notes:
 | RabbitMQ management | http://localhost:15672 | `guest` / `guest` |
 
 These are default local development credentials only. Do not use them in a deployed environment.
+
+### Running scripts without Docker
+
+The Python scripts can also run directly on your machine against the Compose services (RustFS on `localhost:9000`, RabbitMQ on `localhost:5672`). Install `requirements.txt` into a Python 3.12 environment, then run from the project root with `PYTHONPATH=.` so the scripts can import the shared `common/` package (the Docker image sets `PYTHONPATH=/app` for the same reason).
+
+```bash
+export PYTHONPATH=.
+RUN=$(date -u +%Y%m%dT%H%M%SZ)
+RUN_ID=$RUN python gold/build_gold.py
+RUN_ID=$RUN python quality/check_gold.py
+RUN_ID=$RUN python gold/publish_gold.py
+python ml/train.py
+streamlit run dashboard/Overview.py
+```
+
+In PowerShell:
+
+```powershell
+$env:PYTHONPATH = "."
+$env:RUN_ID = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+python gold/build_gold.py
+python quality/check_gold.py
+python gold/publish_gold.py
+python ml/train.py
+```
+
+`pytest` doesn't need this: `pyproject.toml` already puts the project root on its path.
 
 ## Run on a schedule with Airflow
 
@@ -177,7 +204,7 @@ docker compose run --rm publish-gold python gold/publish_gold.py --rollback-to <
 ```
 
 - **Publishing is one write:** it rewrites `_current.json` with the run id, path, publish time, row count and check results. That single PUT of one small object is atomic for readers: they get either the old or the new pointer, never a mix. They then read files that never change once published, so the three tables always come from the same run.
-- **Rollback:** this re-publishes an earlier run, and only one that has `checks_passed.json`. The same `--rollback-to` command also rolls forward again.
+- **Rollback:** this re-publishes an earlier run, and only one that has `checks_passed.json`. The same `--rollback-to` command also rolls forward again; it prints "Rolled back to" or "Rolled forward to" by comparing the runs' build times. The pointer keeps `previous_run_id`, so the run you left is always one command away.
 - **Retention:** the newest 7 runs are kept. The current and previous published runs are never deleted, so a rollback target always exists.
 - **Readers:** the dashboard re-reads the pointer at most every 5 minutes and caches data per run, so a new publish appears without a restart. The caption shows the data version.
 - **Data lineage:** every model version records the Gold `run_id` it was trained on.
@@ -195,7 +222,7 @@ The tests need no Docker, network or API access. The pipeline logic lives in sma
 | `tests/test_transformer.py` | Type conversion, dedupe, 0/0 coordinates, quarantine reasons |
 | `tests/test_gold_dedupe.py` | Newest `source_updated_at` wins, legacy files without the column, one row per crash (on local Parquet files with an in-memory DuckDB) |
 | `tests/test_quality_checks.py` | A passing and a failing fixture for every quality check |
-| `tests/test_gold_wap.py` | Write -> audit -> publish with an in-memory fake S3: publish refuses unaudited runs, the pointer round-trips, a failed audit leaves the pointer unchanged, retention and rollback, row count compared with the published run |
+| `tests/test_gold_wap.py` | Write -> audit -> publish with an in-memory fake S3: publish refuses unaudited runs, the pointer round-trips, a failed audit leaves the pointer unchanged, retention, rollback and its back/forward message, row count compared with the published run |
 | `tests/test_model_registry.py` | Validation gate (promote, reject, no current model, exact-threshold boundary) and version retention |
 | `extractor/main_test.go` | API query building for both modes, watermark minus lookback, `-since` parsing, `getenv` fallback |
 
@@ -219,6 +246,8 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request,
 These results come from the initial 100,000-crash backfill and are kept as a fixed snapshot in `ml/metrics.json`. Since incremental loads change the data daily, every retrain writes its live metrics to `s3://models/injury_model/`:
 - **`versions/<timestamp>/metrics.json`:** every training run.
 - **`latest/metrics.json`:** the model currently served.
+
+Each live metrics file also records `gold_run_id`, the published Gold run (from `_current.json`) the model was trained on, so any result can be traced back to the exact audited data. The snapshot below predates write -> audit -> publish, so it has no run id.
 
 ### Model performance
 
@@ -259,8 +288,8 @@ From the Gold tables (100,000 crashes, January to November 2026):
 - **Medallion architecture:** raw API responses are kept untouched in Bronze, so Silver can be regenerated with new cleaning rules without calling the API again. Gold is rebuilt from all of Silver on every run.
 - **Write -> audit -> publish for Gold:**
   - **Why:** an earlier version wrote Gold in place, so the dashboard could show a build before its checks ran, and a reader could mix tables from two builds.
-  - **How it works now:** each build goes to its own run folder, is audited there, and becomes visible only through a one-object pointer switch. Run folders are never changed once they could be published: rebuilding a run removes its audit marker, and the published run can't be rebuilt.
-  - **Payoff:** bad data never reaches readers, and rollback is just pointing back.
+  - **How it works now:** each build goes to its own run folder (`s3://gold/runs/<run_id>/`) and is audited there. A passing audit writes `checks_passed.json`, and the run becomes visible only when `publish_gold` rewrites the one-object pointer `s3://gold/_current.json`. Run folders are never changed once they could be published: rebuilding a run removes its audit marker, and the published run can't be rebuilt.
+  - **Payoff:** bad data never reaches readers, and rollback (or roll forward) is just pointing at another audited run with `--rollback-to`. The current and previous runs are protected from retention.
 - **Time-based train/test split:** the model trains on older crashes and is tested on the newest 20%. This mirrors real use (predicting future crashes) and avoids the leakage a random split would allow.
 - **Incremental loads with a watermark:**
   - **The watermark:** after each successful incremental run, the extractor saves the newest `:updated_at` it saw to `s3://bronze/_state/crashes_watermark.json`. The next run asks the API only for records updated after that point.
@@ -274,7 +303,7 @@ From the Gold tables (100,000 crashes, January to November 2026):
   - **On failure:** the live model stays in place and the trainer exits non-zero, so the Airflow task fails visibly instead of quietly serving a worse model.
 - **Resilient extraction:** each page is retried up to 5 times with increasing waits (30s, 60s, ...). Failures exit with a non-zero code so Airflow marks the task as failed. In full mode, `-start` resumes a backfill from a failed page.
 - **RustFS instead of MinIO:** in October 2025 MinIO stopped publishing free community Docker images. RustFS is an S3-compatible alternative with an official image, and the services use it through standard S3 APIs (AWS SDK for Go, boto3 and DuckDB httpfs).
-- **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose. The Python services share the `common/` package. The image sets `PYTHONPATH=/app` for it, so when running a script outside Docker, set `PYTHONPATH=.` from the project root.
+- **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose. The Python services share the `common/` package. The image sets `PYTHONPATH=/app` for it, so when running a script outside Docker, set `PYTHONPATH=.` from the project root (see [Running scripts without Docker](#running-scripts-without-docker)).
 - **Airflow tasks run as Docker containers:** each task uses DockerOperator to start the same image the service uses on its own. Airflow only schedules and monitors, so its image doesn't need Go, pandas or scikit-learn, and the jobs behave identically whether run by hand or by the DAG. For the same reason the model lives in an S3 bucket rather than a local folder: short-lived task containers and the dashboard can all reach it over the network.
 
 ## Project structure

@@ -188,6 +188,23 @@ def test_rollback_switches_the_pointer(s3, monkeypatch):
     assert pointer["previous_run_id"] == "r2"  # so you can roll forward again
 
 
+def test_rollback_message_says_back_or_forward_by_build_time(s3, monkeypatch, capsys):
+    publish_audited(s3, "r1")
+    publish_audited(s3, "r2")
+    run_cli(monkeypatch, "--rollback-to", "r1")
+    assert "Rolled back to r1" in capsys.readouterr().out
+    run_cli(monkeypatch, "--rollback-to", "r2")
+    assert "Rolled forward to r2" in capsys.readouterr().out
+
+
+def test_rollback_message_falls_back_when_timing_is_unknown():
+    t = datetime(2026, 12, 1)
+    runs = [{"run_id": "a", "built_at": t}, {"run_id": "b", "built_at": t}]
+    assert publish_gold.rollback_message("a", "gone", runs) == "Switched published run to a"
+    assert publish_gold.rollback_message("a", None, runs) == "Switched published run to a"
+    assert publish_gold.rollback_message("a", "b", runs) == "Switched published run to a"  # tie
+
+
 def test_rollback_refuses_an_unaudited_run(s3, monkeypatch):
     publish_audited(s3, "r1")
     build_run(s3, "unaudited")
