@@ -233,12 +233,18 @@ def rollback(client):
 
 
 def format_versions(client):
+    # search_model_versions doesn't fill in aliases, so ask for each alias directly
+    alias_of = {}
+    for alias in (CHAMPION, PREVIOUS):
+        mv = get_alias(client, alias)
+        if mv is not None:
+            alias_of.setdefault(str(mv.version), []).append(alias)
     rows = []
     for mv in sorted(client.search_model_versions(f"name='{MODEL_NAME}'"), key=lambda m: -int(m.version)):
         auc = client.get_run(mv.run_id).data.metrics.get("roc_auc")
         rows.append((mv.version, mv.tags.get("validation_status", "-"),
                      f"{auc:.3f}" if auc is not None else "-", mv.tags.get("gold_run_id", "-"),
-                     ",".join(sorted(mv.aliases))))
+                     ",".join(alias_of.get(str(mv.version), []))))
     header = ("VERSION", "GATE", "ROC_AUC", "GOLD_RUN_ID", "ALIASES")
     widths = [max(len(str(x)) for x in col) for col in zip(header, *rows)]
     return "\n".join("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip() for row in [header, *rows])

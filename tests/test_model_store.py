@@ -143,6 +143,9 @@ def test_rollback_to_previous_and_forward_again(client, data):
 
     assert model_store.rollback(client) == (v1, v2)
     assert aliases(client) == (v1, v2)
+    listing = model_store.format_versions(client).splitlines()
+    assert listing[1].split()[0] == v2 and listing[1].endswith("previous")
+    assert listing[2].split()[0] == v1 and listing[2].endswith("champion")
     # What the dashboard loads follows the alias
     model = model_store.mlflow.sklearn.load_model(f"models:/{model_store.MODEL_NAME}@champion")
     assert hasattr(model, "predict_proba")
