@@ -44,6 +44,7 @@ TRAIN_ENV = {
     "MLFLOW_TRACKING_URI": "sqlite:////mlflow/mlflow.db",
     "MLFLOW_ARTIFACT_ROOT": "/mlflow/mlartifacts",
     "MLFLOW_DISABLE_AGENT_HINT": "1",
+    "GIT_PYTHON_REFRESH": "quiet",
     "AIRFLOW_RUN_ID": "{{ run_id }}",
 }
 

@@ -29,7 +29,13 @@ from mlflow.tracking import MlflowClient
 EXPERIMENT = "chicago-injury-model"
 MODEL_NAME = "chicago-injury-model"
 CHAMPION, PREVIOUS = "champion", "previous"
-SKOPS_TRUSTED_TYPES = ["sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor"]
+# Types skops won't load unless trusted, reviewed for both candidate models in train.py:
+# - TreePredictor: HistGradientBoosting's tree nodes
+# - numpy.dtype: OneHotEncoder's output dtype (a data type description, no code)
+SKOPS_TRUSTED_TYPES = [
+    "sklearn.ensemble._hist_gradient_boosting.predictor.TreePredictor",
+    "numpy.dtype",
+]
 
 
 class NothingToRollBackTo(Exception):
@@ -170,8 +176,8 @@ def log_training_run(client, model, X_example, params, metrics, tags, importance
             input_example=example,
             registered_model_name=MODEL_NAME,
             # MLflow saves sklearn models with skops, which loads only types it knows are safe.
-            # HistGradientBoosting's tree nodes must be trusted explicitly; we only ever load
-            # models this trainer wrote to our own store, so trust exactly that one type.
+            # We only ever load models this trainer wrote to our own store, so trust exactly the
+            # reviewed types above rather than everything skops reports.
             skops_trusted_types=SKOPS_TRUSTED_TYPES,
         )
     version = str(info.registered_model_version)

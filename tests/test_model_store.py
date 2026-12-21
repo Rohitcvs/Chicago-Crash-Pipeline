@@ -7,8 +7,10 @@ import pandas as pd
 import pytest
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from common import model_store
 
@@ -155,3 +157,21 @@ def test_rollback_needs_a_previous_version(client, data):
     model_store.apply_gate(client, v1, failures=[])
     with pytest.raises(model_store.NothingToRollBackTo):
         model_store.rollback(client)
+
+
+def test_both_candidate_models_can_be_logged_and_loaded(client, data):
+    """train.py picks whichever candidate scores best, so both must survive skops serialization.
+    Built like train.py's pipelines (one-hot with min_frequency, scaler and imputer for logistic)."""
+    _, train, test = data
+    X, y = train[NUMERIC + CATEGORICAL], train["has_injury"]
+    one_hot = OneHotEncoder(handle_unknown="ignore", min_frequency=5, sparse_output=False)
+    logistic = Pipeline([
+        ("prep", ColumnTransformer([
+            ("num", Pipeline([("impute", SimpleImputer(strategy="median")), ("scale", StandardScaler())]), NUMERIC),
+            ("cat", one_hot, CATEGORICAL),
+        ])),
+        ("model", LogisticRegression(max_iter=500, class_weight="balanced")),
+    ]).fit(X, y)
+    _, version = log_run(client, (logistic, train, test))
+    loaded = model_store.mlflow.sklearn.load_model(f"models:/{model_store.MODEL_NAME}/{version}")
+    assert np.allclose(loaded.predict_proba(X.head(20)), logistic.predict_proba(X.head(20)))

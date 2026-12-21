@@ -15,6 +15,7 @@ x-python: &python
     MLFLOW_TRACKING_URI: sqlite:////mlflow/mlflow.db
     MLFLOW_ARTIFACT_ROOT: /mlflow/mlartifacts
     MLFLOW_DISABLE_AGENT_HINT: "1"
+    GIT_PYTHON_REFRESH: quiet  # no git in the image; the commit comes from GIT_COMMIT instead
 
 services:
   rustfs:
@@ -100,7 +101,7 @@ services:
       --backend-store-uri sqlite:////mlflow/mlflow.db
       --default-artifact-root /mlflow/mlartifacts
     ports:
-      - "5000:5000"
+      - "${MLFLOW_PORT:-5000}:5000"  # MLFLOW_PORT=5001 if 5000 is taken (e.g. macOS AirPlay)
     volumes:
       - mlflow_data:/mlflow
     restart: unless-stopped
