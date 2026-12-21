@@ -18,8 +18,10 @@ flowchart LR
     QC -->|pass| PUB[[_current.json<br/>pointer]]
     PUB -->|read| DB[Streamlit dashboard]
     PUB -->|read| ML[ML training]
-    ML -->|gate passed| MO[(Models bucket)]
-    MO --> DB
+    ML -->|every run| MF[(MLflow<br/>runs + registry)]
+    ML -->|gate passed: champion| MF
+    MF -->|models:/...@champion| DB
+    ML -.->|fallback copy| MO[(Models bucket<br/>latest/)]
     AF{{Airflow DAG<br/>daily}} -.->|1. extract| EX
     AF -.->|2. wait for queue| Q
     AF -.->|3. build Gold| DK
@@ -40,7 +42,7 @@ Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches
   - `crash_features`: one row per crash with engineered features (`is_weekend`, `is_night`, `has_injury`)
   - `daily_summary`: crashes, injuries and fatalities per day
   - `cause_summary`: crash count and injury rate per primary cause
-- **ML (scikit-learn):** trains logistic regression and gradient boosting on `crash_features` to predict `has_injury`, keeps the model with the higher ROC AUC, and saves it with its metrics as a new version in the `models` bucket. A validation gate decides whether that version is promoted to `latest/`, the model the dashboard serves.
+- **ML (scikit-learn):** trains logistic regression and gradient boosting on `crash_features` to predict `has_injury`, keeps the model with the higher ROC AUC, and logs the run to MLflow, registering the model as a new version of `chicago-injury-model`. A validation gate decides whether that version gets the `champion` alias, which is the model the dashboard serves. See [Experiment tracking (MLflow)](#experiment-tracking-mlflow).
 - **Dashboard (Streamlit):** three pages:
   - **Overview:** daily trend, causes, time of day, weather, lighting and a crash map, with a date range filter
   - **Injury Model:** model comparison, feature importance and an interactive risk predictor
@@ -57,7 +59,7 @@ Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches
 | Storage | RustFS (S3-compatible object storage), Parquet |
 | Messaging | RabbitMQ (durable queue, persistent messages, manual acks) |
 | Processing | pandas, DuckDB (httpfs extension) |
-| ML | scikit-learn (logistic regression, histogram gradient boosting), joblib |
+| ML | scikit-learn (logistic regression, histogram gradient boosting), MLflow (tracking and model registry), joblib |
 | Dashboard | Streamlit, Plotly |
 | Orchestration | Apache Airflow 3 (DockerOperator, sensors) |
 | Infrastructure | Docker, Docker Compose (multi-stage Go build, shared Python image, healthchecks, one-shot bucket setup, profiles) |
@@ -86,7 +88,7 @@ RUN=$(date -u +%Y%m%dT%H%M%SZ)                 # one id for the whole Gold run
 docker compose run --rm -e RUN_ID=$RUN gold         # write: build Gold into runs/$RUN/
 docker compose run --rm -e RUN_ID=$RUN check-gold   # audit: quality checks on that run
 docker compose run --rm -e RUN_ID=$RUN publish-gold # publish: point _current.json at it
-docker compose run --rm trainer                # train on published Gold, promote the model if it passes the gate
+docker compose run --rm trainer                # train on published Gold, log to MLflow, champion if it passes the gate
 ```
 
 In PowerShell, set the id with `$RUN = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")` and use `$RUN` the same way.
@@ -108,6 +110,7 @@ Notes:
 |---|---|---|
 | RustFS console | http://localhost:9001 | `rustfsadmin` / `rustfsadmin` |
 | RabbitMQ management | http://localhost:15672 | `guest` / `guest` |
+| MLflow UI | http://localhost:5000 | none |
 
 These are default local development credentials only. Do not use them in a deployed environment.
 
@@ -138,6 +141,40 @@ python ml/train.py
 
 `pytest` doesn't need this: `pyproject.toml` already puts the project root on its path.
 
+## Experiment tracking (MLflow)
+
+Every retrain is logged as one run in the MLflow experiment `chicago-injury-model`, and its model is registered as a new version of the registered model `chicago-injury-model`. The helpers live in `common/model_store.py`, shared by the trainer and the dashboard.
+
+| Logged | What |
+|---|---|
+| Params | Model type and hyperparameters, train/test date ranges of the time-based split, feature lists, row counts |
+| Metrics | ROC AUC, average precision, the baseline average precision (the test set's injury rate, which random guessing scores) and the lift over that baseline |
+| Tags | `git_commit`, `gold_run_id` (the published Gold run it was trained on), `airflow_run_id` when run by the DAG |
+| Artifacts | Permutation importance table and chart, `metrics.json`, and the model with an input signature and example |
+
+**Open the UI** at **http://localhost:5000** (`docker compose up -d` starts the `mlflow` service). Set `MLFLOW_PORT` to use another host port if 5000 is taken, e.g. `MLFLOW_PORT=5001 docker compose up -d mlflow`.
+
+**Where it's stored:** the location comes from `MLFLOW_TRACKING_URI`, so it can point at a tracking server later without code changes.
+- **In Docker (Compose and Airflow):** `sqlite:////mlflow/mlflow.db` with artifacts in `/mlflow/mlartifacts`, on the `mlflow_data` volume shared by the trainer, dashboard and UI.
+- **Running scripts directly:** `sqlite:///mlflow.db` with artifacts in `./mlartifacts` (both git-ignored).
+
+**Promotion:** the existing validation gate is the only promotion rule. It compares the new model with the current `champion` (or, before the first champion, with the S3 `latest/` model):
+- **Pass:** the version gets the alias `champion`, and the old champion gets `previous`. The model is also copied to `s3://models/injury_model/latest/` as a fallback.
+- **Fail:** the version stays registered with the tags `validation_status=rejected` and `rejection_reason`, `champion` doesn't move, and the trainer exits non-zero.
+
+**Serving:** the Injury Model page loads `models:/chicago-injury-model@champion` and that run's `metrics.json`, re-checking every 5 minutes, and shows which version it serves. If the registry has no champion yet, it falls back to `s3://models/injury_model/latest/` and says so.
+
+**Rollback:**
+
+```bash
+docker compose run --rm trainer python -m common.model_store --list      # versions, gate result, ROC AUC, aliases
+docker compose run --rm trainer python -m common.model_store --rollback  # swap champion and previous
+```
+
+Rollback swaps the two aliases, so running it again rolls forward. The dashboard follows within 5 minutes.
+
+**Code version in Docker:** the image has no `.git`, so the commit is recorded at build time. Build with `GIT_COMMIT=$(git rev-parse HEAD) docker compose build` (otherwise `git_commit` is `unknown`).
+
 ## Run on a schedule with Airflow
 
 The `chicago_crash_pipeline` DAG runs the batch jobs daily in order:
@@ -150,6 +187,7 @@ extract >> wait_for_transformer >> build_gold >> check_gold >> publish_gold >> t
 - **`wait_for_transformer`** is a sensor. It polls the RabbitMQ management API every 30 seconds (for up to 30 minutes) and continues once `bronze_files` has no waiting or in-progress messages.
 - **`build_gold`, `check_gold`, `publish_gold`** share one `RUN_ID` derived from the Airflow run id, so all three work on the same run folder. A failed check stops the run before anything is published or retrained, and readers keep seeing the previously published Gold.
 - **Retries:** every task retries twice, 5 minutes apart, except `check_gold`: a failed data check is deterministic, so it fails immediately.
+- **`train_model`** mounts the `mlflow_data` volume and tags its MLflow run with the Airflow run id.
 - **One run at a time:** only one run is active, and missed days are not backfilled.
 
 Start Airflow (after `docker compose up -d --build`):
@@ -215,7 +253,7 @@ The transformer doesn't silently drop invalid rows. Rows with a missing ID, date
 
 ### Tests
 
-The tests need no Docker, network or API access. The pipeline logic lives in small pure functions, and the code that talks to S3 and RabbitMQ only runs from each script's `main()`.
+There are 85 Python tests and 6 Go tests. They need no Docker, network or API access. The pipeline logic lives in small pure functions, the code that talks to S3 and RabbitMQ only runs from each script's `main()`, and the MLflow tests use a throwaway SQLite store per test.
 
 | Suite | Covers |
 |---|---|
@@ -224,6 +262,7 @@ The tests need no Docker, network or API access. The pipeline logic lives in sma
 | `tests/test_quality_checks.py` | A passing and a failing fixture for every quality check |
 | `tests/test_gold_wap.py` | Write -> audit -> publish with an in-memory fake S3: publish refuses unaudited runs, the pointer round-trips, a failed audit leaves the pointer unchanged, retention, rollback and its back/forward message, row count compared with the published run |
 | `tests/test_model_registry.py` | Validation gate (promote, reject, no current model, exact-threshold boundary) and version retention |
+| `tests/test_model_store.py` | MLflow on a temporary SQLite store: a run records the expected params, metrics, tags and artifacts; a passing model becomes `champion` and the old one `previous`; a failing one is tagged rejected and gets no alias; rollback to `previous` and forward again; both candidate models (logistic regression and gradient boosting) survive saving and loading |
 | `extractor/main_test.go` | API query building for both modes, watermark minus lookback, `-since` parsing, `getenv` fallback |
 
 Run them locally:
@@ -243,7 +282,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request,
 
 ## Results (100K snapshot, Nov 2026)
 
-These results come from the initial 100,000-crash backfill and are kept as a fixed snapshot in `ml/metrics.json`. Since incremental loads change the data daily, every retrain writes its live metrics to `s3://models/injury_model/`:
+These results come from the initial 100,000-crash backfill and are kept as a fixed snapshot in `ml/metrics.json`. Since incremental loads change the data daily, live results are in MLflow (every run, and the `champion` version), and every retrain also writes its metrics to `s3://models/injury_model/`:
 - **`versions/<timestamp>/metrics.json`:** every training run.
 - **`latest/metrics.json`:** the model currently served.
 
@@ -297,10 +336,12 @@ From the Gold tables (100,000 crashes, January to November 2026):
   - **Safe to re-run:** the watermark moves only after every page has been saved and published, so a failed run is retried from the same point. Re-running with nothing new publishes nothing.
   - **Lookback window:** each run re-reads the 10 minutes before the watermark (configurable with `-lookback`). This catches records that only become visible in the API after a run has passed their timestamp, for example the tail of a large batch still being written. Re-read rows are published only alongside genuinely new ones, and Gold's dedupe turns them into no-ops.
   - **Versions in Gold:** Gold keeps the version with the latest `source_updated_at`, so an amended crash replaces its old row instead of being counted twice.
-- **Model versioning and a validation gate:**
-  - **Versioning:** every training run is saved under `s3://models/injury_model/versions/<UTC timestamp>/`, so any model can be traced or rolled back.
-  - **The gate:** a version is promoted to `latest/` only if its ROC AUC is at least 0.78 and no more than 0.01 below the current `latest/` model.
-  - **On failure:** the live model stays in place and the trainer exits non-zero, so the Airflow task fails visibly instead of quietly serving a worse model.
+- **Model registry with a validation gate:**
+  - **Versioning:** every training run is a registered MLflow model version, with its params, metrics and lineage, so any model can be traced or rolled back. The files are also kept under `s3://models/injury_model/versions/<UTC timestamp>/` (newest 30).
+  - **The gate:** a version gets the `champion` alias only if its ROC AUC is at least 0.78 and no more than 0.01 below the current champion.
+  - **On failure:** the champion stays in place, the version is tagged with the reason, and the trainer exits non-zero, so the Airflow task fails visibly instead of quietly serving a worse model.
+  - **Aliases, not stages:** MLflow's newer aliases (`champion`, `previous`) replace the deprecated Staging/Production stages. Promotion and rollback only move a label; no files are copied.
+  - **One store shared by name:** Airflow starts the trainer as a sibling container, which can't bind-mount a Windows repo path, so the MLflow store lives on a named Docker volume that every container mounts at the same path (`/mlflow`). Artifact locations are stored as absolute paths, so the path must match everywhere.
 - **Resilient extraction:** each page is retried up to 5 times with increasing waits (30s, 60s, ...). Failures exit with a non-zero code so Airflow marks the task as failed. In full mode, `-start` resumes a backfill from a failed page.
 - **RustFS instead of MinIO:** in October 2025 MinIO stopped publishing free community Docker images. RustFS is an S3-compatible alternative with an official image, and the services use it through standard S3 APIs (AWS SDK for Go, boto3 and DuckDB httpfs).
 - **Configurable endpoints:** all service addresses come from environment variables with `localhost` defaults, so the same code runs on a laptop or in Docker Compose. The Python services share the `common/` package. The image sets `PYTHONPATH=/app` for it, so when running a script outside Docker, set `PYTHONPATH=.` from the project root (see [Running scripts without Docker](#running-scripts-without-docker)).
@@ -322,7 +363,8 @@ Chicago-Crash-Pipeline/
 ├── transformer/
 │   └── consumer.py           # RabbitMQ consumer: Bronze -> Silver (+ quarantine)
 ├── common/
-│   └── gold_store.py         # shared Gold pointer, audit marker, runs and retention helpers
+│   ├── gold_store.py         # shared Gold pointer, audit marker, runs and retention helpers
+│   └── model_store.py        # MLflow tracking, registry aliases, rollback
 ├── gold/
 │   ├── build_gold.py         # write: DuckDB Silver -> a new Gold run folder
 │   └── publish_gold.py       # publish, rollback, list runs
