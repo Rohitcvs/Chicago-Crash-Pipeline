@@ -3,3 +3,7 @@ __pycache__/
 *.joblib
 *.exe
 .env
+# Local MLflow store (sqlite:///mlflow.db + ./mlartifacts) when running outside Docker
+mlflow.db
+mlartifacts/
+mlruns/
