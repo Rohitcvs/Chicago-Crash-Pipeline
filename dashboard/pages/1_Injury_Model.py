@@ -11,6 +11,7 @@ import streamlit as st
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from common import model_store
 from common.gold_store import NoPublishedGold, current_gold, describe_version, table_uri
 
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
@@ -19,7 +20,7 @@ st.set_page_config(page_title="Injury Model", layout="wide")
 
 
 MODEL_BUCKET = "models"
-MODEL_PREFIX = "injury_model/latest"  # the trainer promotes a model here only if it passes its validation gate
+MODEL_PREFIX = "injury_model/latest"  # fallback: the trainer copies each champion here too
 
 
 @st.cache_resource
@@ -38,19 +39,28 @@ def get_s3():
     )
 
 
-# ttl: re-download hourly so a scheduled retrain shows up without restarting the app
-@st.cache_resource(ttl=3600)
+# ttl: re-check every 5 minutes so a promotion or rollback shows up without restarting the app
+@st.cache_resource(ttl=300)
 def load_model():
+    """(model, metrics, source): the MLflow champion, or S3 latest/ if the registry has no champion.
+
+    The champion alias is resolved once and the model is loaded by that version number, so the
+    model and its metrics.json always come from the same version even if the alias moves meanwhile.
+    """
+    client = model_store.connect()
+    champ = model_store.get_alias(client, model_store.CHAMPION)
+    if champ is not None:
+        model = model_store.mlflow.sklearn.load_model(f"models:/{model_store.MODEL_NAME}/{champ.version}")
+        metrics = model_store.mlflow.artifacts.load_dict(f"runs:/{champ.run_id}/metrics.json")
+        return model, metrics, (f"MLflow registry: models:/{model_store.MODEL_NAME}@{model_store.CHAMPION} "
+                                f"(version {champ.version})")
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "injury_model.joblib")
         get_s3().download_file(MODEL_BUCKET, f"{MODEL_PREFIX}/injury_model.joblib", path)
-        return joblib.load(path)
-
-
-@st.cache_data(ttl=3600)
-def load_metrics():
+        model = joblib.load(path)
     obj = get_s3().get_object(Bucket=MODEL_BUCKET, Key=f"{MODEL_PREFIX}/metrics.json")
-    return json.loads(obj["Body"].read())
+    return model, json.loads(obj["Body"].read()), (
+        f"fallback s3://{MODEL_BUCKET}/{MODEL_PREFIX}/ (the MLflow registry has no champion yet)")
 
 
 # Re-read the _current.json pointer at most every 5 minutes, so a new publish shows up without a restart
@@ -86,15 +96,15 @@ DAYS = {"Sunday": 1, "Monday": 2, "Tuesday": 3, "Wednesday": 4,
         "Thursday": 5, "Friday": 6, "Saturday": 7}
 
 try:
-    model = load_model()
-    metrics = load_metrics()
+    model, metrics, model_source = load_model()
 except ClientError as e:
     # Only "not found" means the trainer hasn't run; other errors (e.g. bad credentials) should surface
     if e.response["Error"]["Code"] not in ("404", "NoSuchKey", "NoSuchBucket"):
         raise
     st.title("Injury prediction model")
     st.info(
-        f"No trained model found in s3://{MODEL_BUCKET}/{MODEL_PREFIX}/. "
+        "No trained model found: the MLflow registry has no champion and "
+        f"s3://{MODEL_BUCKET}/{MODEL_PREFIX}/ is empty. "
         "Run the trainer first: `docker compose run --rm trainer`"
     )
     st.stop()
@@ -114,6 +124,7 @@ st.caption(
     f"Model trained on data version {metrics.get('gold_run_id', 'unknown (trained before lineage was recorded)')}; "
     f"dropdown options from {describe_version(gold)[0].lower() + describe_version(gold)[1:]}."
 )
+st.caption(f"Serving model from {model_source}.")
 
 # Model scores
 best = metrics["best_model"]

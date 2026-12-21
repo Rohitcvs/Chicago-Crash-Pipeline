@@ -18,6 +18,7 @@ from sklearn.metrics import average_precision_score, classification_report, roc_
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from common import model_store
 from common.gold_store import current_gold, table_uri
 from model_registry import gate_failures, versions_to_delete
 
@@ -87,6 +88,7 @@ models = {
 }
 
 results = {}
+unrounded = {}  # exact scores for MLflow; results (rounded) feeds metrics.json and the gate
 for name, pipe in models.items():
     pipe.fit(X_train, y_train)
     proba = pipe.predict_proba(X_test)[:, 1]
@@ -95,6 +97,7 @@ for name, pipe in models.items():
     auc = roc_auc_score(y_test, proba)
     ap = average_precision_score(y_test, proba)
     results[name] = {"roc_auc": round(auc, 3), "avg_precision": round(ap, 3)}
+    unrounded[name] = (auc, ap)
 
     print(f"=== {name} ===")
     print(f"ROC AUC: {auc:.3f}   Average precision: {ap:.3f}")
@@ -192,26 +195,44 @@ with tempfile.TemporaryDirectory() as tmp:
     upload(f"versions/{version}", files)
     print(f"\nSaved version s3://{MODEL_BUCKET}/{MODEL_PREFIX}/versions/{version}/")
 
-    # 7. Validation gate (rules in model_registry.gate_failures)
+    # 7. Track the run in MLflow and register the model as a new version (not promoted yet)
+    client = model_store.connect()
+    run_id, mv = model_store.log_training_run(
+        client, best, X_train,
+        params=model_store.build_params(best_name, best, train, test, NUMERIC, CATEGORICAL),
+        metrics=model_store.build_metrics(*unrounded[best_name], y_test.mean()),
+        tags=model_store.build_tags(gold, version),
+        importance=importance, report=metrics,
+    )
+    print(f"MLflow: run {run_id} in experiment '{model_store.EXPERIMENT}', "
+          f"registered as {model_store.MODEL_NAME} version {mv} ({model_store.tracking_uri()})")
+
+    # 8. Validation gate (rules in model_registry.gate_failures). The model to beat is the MLflow
+    # champion; before anything has been promoted in MLflow, it is the S3 latest/ model.
     new_auc = results[best_name]["roc_auc"]
+    current_auc = model_store.champion_auc(client)
     current = current_latest_metrics()
-    current_auc = None
-    if current is None:
-        print("No model in latest/ yet, so the comparison check is skipped")
-    else:
+    if current_auc is not None:
+        print(f"Current champion: version {model_store.get_alias(client, model_store.CHAMPION).version}, "
+              f"ROC AUC {current_auc:.3f}")
+    elif current is not None:
         current_auc = current["results"][current["best_model"]]["roc_auc"]
-        print(f"Current latest: version {current.get('version', 'unknown')}, ROC AUC {current_auc:.3f}")
+        print(f"No MLflow champion yet; comparing with S3 latest/ (version {current.get('version', 'unknown')}, "
+              f"ROC AUC {current_auc:.3f})")
+    else:
+        print("No champion and no model in latest/ yet, so the comparison check is skipped")
     failures = gate_failures(new_auc, current_auc, MIN_ROC_AUC, MAX_AUC_DROP)
+    model_store.apply_gate(client, mv, failures)
 
     if failures:
-        print("Validation gate FAILED, keeping the current latest model:")
+        print(f"Validation gate FAILED. Version {mv} is registered as rejected; champion unchanged:")
         for reason in failures:
             print(f"  - {reason}")
         prune_versions(protected=current.get("version") if current else None)
         sys.exit(1)  # non-zero exit marks the Airflow task as failed
 
-    # 8. Promote
+    # 9. Promote: champion alias in MLflow, plus the S3 latest/ copy the dashboard falls back to
     upload("latest", files)
-    print(f"Validation gate passed (ROC AUC {new_auc:.3f}). Promoted version {version} "
-          f"to s3://{MODEL_BUCKET}/{MODEL_PREFIX}/latest/")
+    print(f"Validation gate passed (ROC AUC {new_auc:.3f}). Version {mv} is now '{model_store.CHAMPION}'; "
+          f"also copied to s3://{MODEL_BUCKET}/{MODEL_PREFIX}/latest/")
     prune_versions(protected=version)

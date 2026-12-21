@@ -3,3 +3,6 @@
 **/__pycache__
 **/*.joblib
 .env
+mlflow.db
+mlartifacts
+mlruns
