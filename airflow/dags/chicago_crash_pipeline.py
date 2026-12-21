@@ -12,8 +12,9 @@ Chicago crash pipeline: daily orchestration of the batch jobs.
   run folder (s3://gold/runs/<run_id>/) that nobody reads yet; check_gold audits that folder;
   publish_gold switches s3://gold/_current.json to it. A failed audit stops the run and leaves
   the published Gold (what the dashboard and trainer read) untouched.
-- train_model: retrains the injury model on the published Gold, saves a version and promotes it
-  to s3://models/injury_model/latest/ only if it passes the validation gate.
+- train_model: retrains the injury model on the published Gold, logs an MLflow run and registers
+  the model as a new version of chicago-injury-model. Only if it passes the validation gate does
+  it get the "champion" alias (and a copy in s3://models/injury_model/latest/).
 
 Every task runs in its own container from the project's images, on the Compose network,
 so Airflow only schedules and monitors the work and needs none of the pipeline's libraries.
@@ -24,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from airflow.providers.docker.operators.docker import DockerOperator
 from airflow.sdk import DAG, task
+from docker.types import Mount
 
 # Compose network; the project name is pinned with `name:` in docker-compose.yml
 NETWORK = "chicago-crash-pipeline_default"
@@ -33,6 +35,17 @@ QUEUE_API = "http://rabbitmq:15672/api/queues/%2F/bronze_files"  # %2F = default
 # The same RUN_ID for build, check and publish, so all three work on one Gold run folder.
 # "{{ run_id }}" is filled in by Airflow at run time; each service sanitizes it identically for S3.
 GOLD_RUN_ENV = {"S3_ENDPOINT": S3_ENDPOINT, "RUN_ID": "{{ run_id }}"}
+
+# MLflow store: the named volume from docker-compose.yml (Airflow starts sibling containers, so it
+# mounts the volume by name rather than a host path). AIRFLOW_RUN_ID is tagged on the MLflow run.
+MLFLOW_VOLUME = "chicago-crash-pipeline_mlflow_data"
+TRAIN_ENV = {
+    "S3_ENDPOINT": S3_ENDPOINT,
+    "MLFLOW_TRACKING_URI": "sqlite:////mlflow/mlflow.db",
+    "MLFLOW_ARTIFACT_ROOT": "/mlflow/mlartifacts",
+    "MLFLOW_DISABLE_AGENT_HINT": "1",
+    "AIRFLOW_RUN_ID": "{{ run_id }}",
+}
 
 # Shared settings for every containerised task
 docker_defaults = dict(
@@ -115,7 +128,8 @@ with DAG(
         task_id="train_model",
         image="crash-python",
         command="python ml/train.py",
-        environment={"S3_ENDPOINT": S3_ENDPOINT},
+        environment=TRAIN_ENV,
+        mounts=[Mount(source=MLFLOW_VOLUME, target="/mlflow", type="volume")],
         **docker_defaults,
     )
 
