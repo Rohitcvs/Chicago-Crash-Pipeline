@@ -19,6 +19,14 @@ class FakeS3:
     def put_object(self, Bucket, Key, Body):
         self.puts[(Bucket, Key)] = Body
 
+    def get_paginator(self, name):
+        keys = self.bronze
+
+        class Paginator:
+            def paginate(self, Bucket, Prefix):
+                return [{"Contents": [{"Key": k} for k in sorted(keys) if k.startswith(Prefix)]}]
+        return Paginator()
+
 
 class FakeChannel:
     def __init__(self):
@@ -92,3 +100,47 @@ def test_transformer_columns_match_the_silver_schema():
     # Order doesn't matter: conform() puts columns in schema order.
     assert set(consumer.KEEP_COLUMNS) | {"source_updated_at"} == set(delta_store.SCHEMA.names)
     assert set(consumer.NUMERIC_COLUMNS) == set(delta_store.NUMERIC_COLUMNS)
+
+
+def test_wrong_schema_page_is_quarantined_whole_and_silver_untouched(silver, monkeypatch, capsys):
+    deliver(monkeypatch, "crashes/2026-12-01/p01.json", [raw("A", 1, "2026-12-01T10:00:00Z")])
+    version = delta_store.DeltaTable(silver).version()
+    real_clean = consumer.clean
+
+    def broken_clean(records):  # e.g. a future code change that drops a required column
+        df, q = real_clean(records)
+        return df.drop(columns="crash_date"), q
+    monkeypatch.setattr(consumer, "clean", broken_clean)
+
+    s3, ch = deliver(monkeypatch, "crashes/2026-12-02/p01.json",
+                     [raw("A", 2, "2026-12-02T10:00:00Z"), raw("B", 0, "2026-12-02T10:00:00Z")])
+
+    assert "REJECTED page (2 rows), Silver unchanged" in capsys.readouterr().out
+    assert ch.acked == [7]  # acked: retrying the same page would fail the same way
+    q = pd.read_parquet(io.BytesIO(s3.puts[("silver", "_quarantine/crashes/2026-12-02/p01.parquet")]))
+    assert sorted(q["crash_record_id"]) == ["A", "B"]
+    assert q["reason"].str.startswith("page rejected: page is missing required column(s): crash_date").all()
+    assert delta_store.DeltaTable(silver).version() == version
+    assert delta_store.read_silver(silver).set_index("crash_record_id").loc["A", "injuries_total"] == 1
+
+
+def test_replay_bronze_rebuilds_silver_and_is_safe_to_repeat(silver, monkeypatch, capsys):
+    day1, day2 = "2026-11-30T10:00:00Z", "2026-12-02T10:00:00Z"
+    bronze = {
+        "crashes/2026-11-30/full_page01.json": [raw("A", 1, day1), raw("B", 0, day1)],
+        "crashes/2026-12-02/incr_page01.json": [raw("A", 2, day2), raw("C", 0, day2)],
+        "crashes/2026-12-02/notes.txt": [],
+    }
+    monkeypatch.setattr(consumer, "s3", FakeS3(bronze))
+
+    assert consumer.replay_bronze() == 2  # only .json pages
+    df = delta_store.read_silver(silver).set_index("crash_record_id")
+    assert sorted(df.index) == ["A", "B", "C"] and df.loc["A", "injuries_total"] == 2
+
+    capsys.readouterr()
+    version = delta_store.DeltaTable(silver).version()
+    consumer.replay_bronze()  # again: nothing changes
+    out = capsys.readouterr().out
+    assert out.count("0 inserted, 0 updated") == 2
+    assert len(delta_store.read_silver(silver)) == 3
+    assert delta_store.DeltaTable(silver).version() >= version

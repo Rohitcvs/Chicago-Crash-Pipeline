@@ -121,3 +121,94 @@ def test_s3_paths_get_rustfs_options_and_local_paths_none(monkeypatch):
     assert opts["AWS_ENDPOINT_URL"] == "http://rustfs:9000"
     assert opts["AWS_ALLOW_HTTP"] == "true" and opts["AWS_S3_ALLOW_UNSAFE_RENAME"] == "true"
     assert delta_store.storage_options("/tmp/table") is None
+
+
+# --- history, time travel and maintenance -------------------------------------------------------
+
+def amend_twice(table):
+    delta_store.merge_into_silver(page(crash("A", 1, "2026-12-01T10:00Z"), crash("B", 0, "2026-12-01T10:00Z")), table)
+    delta_store.merge_into_silver(page(crash("A", 2, "2026-12-02T09:00Z")), table)
+    delta_store.merge_into_silver(page(crash("C", 0, "2026-12-03T09:00Z")), table)
+
+
+def test_history_lists_every_commit_with_row_counts(table):
+    amend_twice(table)
+    rows = delta_store.history(table)
+    assert [(r["version"], r["operation"]) for r in rows] == [(2, "MERGE"), (1, "MERGE"), (0, "WRITE")]
+    assert (rows[1]["inserted"], rows[1]["updated"]) == (0, 1)   # the amendment of A
+    assert (rows[0]["inserted"], rows[0]["updated"]) == (1, 0)   # new crash C
+    assert rows[1]["files_added"] == 1 and rows[2]["files_added"] == 1  # MERGE and WRITE name these differently
+    text = delta_store.format_history(rows)
+    assert text.splitlines()[0].split()[:3] == ["VERSION", "TIME", "(UTC)"]
+
+
+def test_read_crash_at_each_version(table):
+    amend_twice(table)
+    assert delta_store.read_crash("A", table, version=0)["injuries_total"] == 1
+    assert delta_store.read_crash("A", table, version=1)["injuries_total"] == 2
+    assert delta_store.read_crash("C", table, version=1) is None        # didn't exist yet
+    assert delta_store.read_crash("C", table)["crash_record_id"] == "C"  # latest
+
+
+def test_maintain_compacts_files_and_keeps_time_travel(table):
+    amend_twice(table)
+    before = len(delta_store.DeltaTable(table).file_uris())
+
+    summary = delta_store.maintain(table)
+
+    assert before > 1 and summary["files_before"] == before
+    assert summary["files_after"] == 1                      # small files compacted into one
+    assert summary["files_vacuumed"] == 0                   # nothing is older than 7 days yet
+    assert sorted(delta_store.read_silver(table)["crash_record_id"]) == ["A", "B", "C"]  # same rows
+    assert delta_store.read_crash("A", table, version=0)["injuries_total"] == 1          # still readable
+    assert delta_store.history(table, limit=1)[0]["operation"] == "OPTIMIZE"
+
+
+def test_maintain_refuses_a_retention_shorter_than_seven_days(table):
+    amend_twice(table)
+    with pytest.raises(ValueError, match="at least 168"):
+        delta_store.maintain(table, retention_hours=24)
+
+
+def test_cli_history_version_and_refused_vacuum(table, capsys):
+    amend_twice(table)
+    delta_store.main(["--table", table, "--history"])
+    assert "MERGE" in capsys.readouterr().out
+    delta_store.main(["--table", table, "--version", "0", "--crash-id", "A"])
+    out = capsys.readouterr().out
+    assert "Crash A at version 0" in out and "injuries_total" in out
+    delta_store.main(["--table", table, "--version", "1"])
+    assert "Version 1: 2 crashes" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="Refusing to vacuum"):
+        delta_store.main(["--table", table, "--maintain", "--retention-hours", "1"])
+
+
+# --- wrong schema is rejected, table untouched --------------------------------------------------
+
+def assert_rejected(table, bad_page, match):
+    delta_store.merge_into_silver(page(crash("A", 1, "2026-12-01T10:00Z")), table)
+    version = delta_store.DeltaTable(table).version()
+    with pytest.raises(delta_store.SchemaMismatch, match=match):
+        delta_store.merge_into_silver(bad_page, table)
+    assert delta_store.DeltaTable(table).version() == version   # no commit happened
+    assert delta_store.read_silver(table)["crash_record_id"].tolist() == ["A"]
+
+
+def test_page_missing_a_required_column_is_rejected(table):
+    bad = page(crash("B", 0, "2026-12-01T10:00Z")).drop(columns="crash_date")
+    assert_rejected(table, bad, "missing required column.*crash_date")
+
+
+def test_page_missing_source_updated_at_is_rejected(table):
+    bad = page(crash("B", 0, "2026-12-01T10:00Z")).drop(columns="source_updated_at")
+    assert_rejected(table, bad, "source_updated_at")
+
+
+def test_value_that_cannot_be_cast_is_rejected(table):
+    bad = page(crash("B", "two", "2026-12-01T10:00Z"))
+    assert_rejected(table, bad, "doesn't fit the Silver schema")
+
+
+def test_null_crash_id_is_rejected(table):
+    bad = page(crash(None, 0, "2026-12-01T10:00Z"))
+    assert_rejected(table, bad, "null crash_record_id")
