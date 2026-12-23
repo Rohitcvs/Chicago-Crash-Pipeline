@@ -6,8 +6,8 @@ Chicago crash pipeline: daily orchestration of the batch jobs.
 - extract: runs the Go extractor in incremental mode. It loads only records changed since the
   last successful run (tracked by a watermark in the Bronze bucket), saves them to Bronze and
   announces each file on the RabbitMQ `bronze_files` queue.
-- wait_for_transformer: the always-on transformer service turns Bronze files into Silver
-  Parquet. This sensor waits until the queue is drained (nothing waiting or in progress).
+- wait_for_transformer: the always-on transformer service MERGEs each Bronze file into the
+  Silver Delta table. This sensor waits until the queue is drained (nothing waiting or in progress).
 - build_gold, check_gold, publish_gold: write -> audit -> publish. build_gold writes a new
   run folder (s3://gold/runs/<run_id>/) that nobody reads yet; check_gold audits that folder;
   publish_gold switches s3://gold/_current.json to it. A failed audit stops the run and leaves

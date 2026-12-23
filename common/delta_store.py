@@ -109,3 +109,12 @@ def read_silver(path=SILVER_TABLE, version=None):
     """The Silver table as pandas: the current version, or an earlier one (time travel)."""
     table = DeltaTable(str(path), version=version, storage_options=storage_options(path))
     return table.to_pandas(engine="datafusion")
+
+
+def read_silver_arrow(path=SILVER_TABLE, version=None):
+    """(Arrow table, version number): one consistent snapshot of Silver, for DuckDB to query.
+
+    The version is the commit that was read, so a Gold build can say exactly which Silver it used.
+    """
+    table = DeltaTable(str(path), version=version, storage_options=storage_options(path))
+    return table.to_pyarrow_table(engine="datafusion"), table.version()

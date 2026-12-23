@@ -7,6 +7,8 @@ import pandas as pd
 import pika
 from botocore.config import Config
 
+from common import delta_store
+
 s3 = boto3.client(
     "s3",
     endpoint_url=os.getenv("S3_ENDPOINT", "http://localhost:9000"),
@@ -125,19 +127,28 @@ def handle_message(ch, method, properties, body):
     # 2. Clean it
     df, quarantined = clean(records)
 
-    # 3. Write Parquet to silver. Mirror the Bronze key (crashes/<date>/<time>_<mode>_pageNN.json ->
-    # .parquet), so names stay unique per page and a redelivered message overwrites its own file.
-    silver_key = msg["key"].removesuffix(".json") + ".parquet"
-    put_parquet(df, silver_key)
-    print(f"Saved to silver/{silver_key}")
+    # 3. MERGE the page into the Silver Delta table: insert new crashes, update amended ones in
+    # place (only with a newer source version). One atomic commit per page, so a redelivered
+    # message just merges the same rows again and changes nothing.
+    if len(df):
+        m = delta_store.merge_into_silver(df, delta_store.SILVER_TABLE)
+        print(f"Merged into {delta_store.SILVER_TABLE}: {m['num_target_rows_inserted']} inserted, "
+              f"{m['num_target_rows_updated']} updated, "
+              f"{len(df) - m['num_target_rows_inserted'] - m['num_target_rows_updated']} unchanged")
+    else:
+        print("No valid rows to merge")
 
     # 4. Keep rejected rows for inspection instead of dropping them silently. They live outside
-    # silver/crashes/, so Gold never reads them.
+    # the Delta table (silver/_quarantine/), so Gold never reads them. The key mirrors the Bronze
+    # key (crashes/<date>/<time>_<mode>_pageNN.json -> .parquet), one file per page.
     if len(quarantined):
-        put_parquet(quarantined, f"_quarantine/{silver_key}")
+        quarantine_key = "_quarantine/" + msg["key"].removesuffix(".json") + ".parquet"
+        put_parquet(quarantined, quarantine_key)
         counts = quarantined["reason"].value_counts().to_dict()
-        print(f"Quarantined {len(quarantined)} rows -> silver/_quarantine/{silver_key}: {counts}")
+        print(f"Quarantined {len(quarantined)} rows -> silver/{quarantine_key}: {counts}")
 
+    # Ack only after the commit (and quarantine file) are written: a crash before this point
+    # means redelivery, which MERGE makes harmless.
     ch.basic_ack(delivery_tag=method.delivery_tag)
 
 
