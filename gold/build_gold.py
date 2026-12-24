@@ -2,44 +2,36 @@ import os
 import sys
 
 import duckdb
+from deltalake.exceptions import TableNotFoundError
 
-from common import gold_store
+from common import delta_store, gold_store
 
 S3_HOST = os.getenv("S3_ENDPOINT", "http://localhost:9000").removeprefix("http://")
 
-SILVER_GLOB = "s3://silver/crashes/**/*.parquet"
+
+class DuplicateCrashIds(RuntimeError):
+    """Silver has more than one row for some crash_record_id (MERGE should make this impossible)."""
 
 
-def create_crashes_table(con, source=SILVER_GLOB):
-    """Read every Silver file and keep one row per crash (the newest version wins).
+def create_crashes_table(con, silver=delta_store.SILVER_TABLE, version=None):
+    """Load one snapshot of the Silver Delta table into DuckDB as `crashes`. Returns its version.
 
-    - union_by_name: older Silver files have no source_updated_at column. Match columns by name
-      and fill the gap with NULL instead of failing on the differing schemas.
-    - Prefer the latest source_updated_at (when the city last amended the record). Rows without
-      it, loaded before the extractor requested system fields, fall back to the newest file.
-      NULLS LAST means any row with a real timestamp beats one without.
+    No dedupe needed any more: the transformer MERGEs on crash_record_id, so Silver already holds
+    exactly one row per crash, the newest source version. Reading through delta-rs uses the same
+    RustFS settings as the writer, and the snapshot is one committed version, never a half-written
+    page. The uniqueness check stays as a guard: Gold must not be built on a broken assumption.
     """
-    # If no Silver file has source_updated_at yet (all written before it existed), the column
-    # doesn't exist at all, so fall back to ordering by file name alone
-    columns = [row[0] for row in con.execute(
-        f"DESCRIBE SELECT * FROM read_parquet('{source}', union_by_name = true)"
-    ).fetchall()]
-    if "source_updated_at" in columns:
-        newest_first = "source_updated_at DESC NULLS LAST, filename DESC"
-    else:
-        newest_first = "filename DESC"
-    con.execute(f"""
-        CREATE OR REPLACE TABLE crashes AS
-        SELECT * EXCLUDE (rn) FROM (
-            SELECT *,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY crash_record_id
-                       ORDER BY {newest_first}
-                   ) AS rn
-            FROM read_parquet('{source}', filename = true, union_by_name = true)
-        )
-        WHERE rn = 1;
-    """)
+    snapshot, silver_version = delta_store.read_silver_arrow(silver, version)
+    con.register("silver_snapshot", snapshot)
+    con.execute("CREATE OR REPLACE TABLE crashes AS SELECT * FROM silver_snapshot")
+    con.unregister("silver_snapshot")
+    total, distinct = con.execute(
+        "SELECT COUNT(*), COUNT(DISTINCT crash_record_id) FROM crashes"
+    ).fetchone()
+    if total != distinct:
+        raise DuplicateCrashIds(
+            f"Silver version {silver_version} has {total - distinct:,} duplicate crash_record_id rows")
+    return silver_version
 
 
 def main():
@@ -56,8 +48,8 @@ def main():
         print(f"Run {run_id} was audited before; removed its {gold_store.MARKER_NAME} (run check_gold again)")
     print(f"Building Gold run {run_id} -> {out}")
 
-    # Gold is a full rebuild from all of Silver on every run: simple and always consistent, and at
-    # this scale (~100K rows) it takes seconds. Much larger data would call for an incremental MERGE.
+    # Gold is a full rebuild from one Silver snapshot on every run: simple and always consistent,
+    # and at this scale (~100K rows) it takes seconds.
     con = duckdb.connect()
 
     # Let DuckDB read/write RustFS like S3
@@ -74,9 +66,13 @@ def main():
         );
     """)
 
-    create_crashes_table(con)
+    try:
+        silver_version = create_crashes_table(con)
+    except TableNotFoundError:
+        sys.exit(f"No Silver Delta table at {delta_store.SILVER_TABLE} yet. Let the transformer process "
+                 "Bronze first (or migrate the old Silver Parquet files), then build Gold.")
     total = con.execute("SELECT COUNT(*) FROM crashes").fetchone()[0]
-    print(f"Unique crashes in silver: {total}")
+    print(f"Read Silver Delta table {delta_store.SILVER_TABLE} at version {silver_version}: {total:,} unique crashes")
 
     # Gold table 1: ML feature table
     con.execute(f"""

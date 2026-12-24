@@ -3,6 +3,7 @@ boto3==1.44.14
 pandas==3.1.1
 pyarrow==26.0.1
 duckdb==2.0.1
+deltalake==1.7.0
 scikit-learn==1.9.1
 joblib==1.6.0
 streamlit==1.67.0

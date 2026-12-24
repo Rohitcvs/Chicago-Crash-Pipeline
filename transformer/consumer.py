@@ -1,3 +1,4 @@
+import argparse
 import io
 import json
 import os
@@ -6,6 +7,8 @@ import boto3
 import pandas as pd
 import pika
 from botocore.config import Config
+
+from common import delta_store
 
 s3 = boto3.client(
     "s3",
@@ -114,34 +117,85 @@ def put_parquet(df, key):
     s3.put_object(Bucket="silver", Key=key, Body=buffer.getvalue())
 
 
-def handle_message(ch, method, properties, body):
-    msg = json.loads(body)
-    print(f"\nNew file: {msg['bucket']}/{msg['key']}")
+def process_bronze_file(bucket, key):
+    """Clean one Bronze file, MERGE its valid rows into Silver and quarantine the rest.
 
+    Shared by the RabbitMQ handler and --replay-bronze, so both behave identically.
+    """
     # 1. Read raw JSON from bronze
-    obj = s3.get_object(Bucket=msg["bucket"], Key=msg["key"])
+    obj = s3.get_object(Bucket=bucket, Key=key)
     records = json.loads(obj["Body"].read())
 
     # 2. Clean it
     df, quarantined = clean(records)
 
-    # 3. Write Parquet to silver. Mirror the Bronze key (crashes/<date>/<time>_<mode>_pageNN.json ->
-    # .parquet), so names stay unique per page and a redelivered message overwrites its own file.
-    silver_key = msg["key"].removesuffix(".json") + ".parquet"
-    put_parquet(df, silver_key)
-    print(f"Saved to silver/{silver_key}")
+    # 3. MERGE the page into the Silver Delta table: insert new crashes, update amended ones in
+    # place (only with a newer source version). One atomic commit per page, so a redelivered
+    # message just merges the same rows again and changes nothing.
+    if len(df):
+        try:
+            m = delta_store.merge_into_silver(df, delta_store.SILVER_TABLE)
+            print(f"Merged into {delta_store.SILVER_TABLE}: {m['num_target_rows_inserted']} inserted, "
+                  f"{m['num_target_rows_updated']} updated, "
+                  f"{len(df) - m['num_target_rows_inserted'] - m['num_target_rows_updated']} unchanged")
+        except delta_store.SchemaMismatch as e:
+            # The page doesn't fit the Silver schema. Nothing was written; quarantine the whole page
+            # with the reason, so the table can't be corrupted and nothing is silently lost.
+            rejected = df.astype("string")
+            rejected["reason"] = f"page rejected: {e}"
+            quarantined = pd.concat([quarantined, rejected], ignore_index=True)
+            print(f"REJECTED page ({len(df)} rows), Silver unchanged: {e}")
+    else:
+        print("No valid rows to merge")
 
     # 4. Keep rejected rows for inspection instead of dropping them silently. They live outside
-    # silver/crashes/, so Gold never reads them.
+    # the Delta table (silver/_quarantine/), so Gold never reads them. The key mirrors the Bronze
+    # key (crashes/<date>/<time>_<mode>_pageNN.json -> .parquet), one file per page.
     if len(quarantined):
-        put_parquet(quarantined, f"_quarantine/{silver_key}")
+        quarantine_key = "_quarantine/" + key.removesuffix(".json") + ".parquet"
+        put_parquet(quarantined, quarantine_key)
         counts = quarantined["reason"].value_counts().to_dict()
-        print(f"Quarantined {len(quarantined)} rows -> silver/_quarantine/{silver_key}: {counts}")
+        print(f"Quarantined {len(quarantined)} rows -> silver/{quarantine_key}: {counts}")
 
+
+def handle_message(ch, method, properties, body):
+    msg = json.loads(body)
+    print(f"\nNew file: {msg['bucket']}/{msg['key']}")
+    process_bronze_file(msg["bucket"], msg["key"])
+    # Ack only after the commit (and quarantine file) are written: a crash before this point
+    # means redelivery, which MERGE makes harmless.
     ch.basic_ack(delivery_tag=method.delivery_tag)
 
 
+def bronze_keys(bucket="bronze", prefix="crashes/"):
+    """Every Bronze page, oldest first (keys start with the extraction date and time)."""
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    return sorted(o["Key"] for page in pages for o in page.get("Contents", []) if o["Key"].endswith(".json"))
+
+
+def replay_bronze(bucket="bronze"):
+    """Rebuild Silver from every Bronze file (migration, or after changing the cleaning rules).
+
+    Safe to run more than once: MERGE turns already-loaded rows into no-ops, and the newest source
+    version of each crash wins regardless of order. Stop the transformer service first, because only
+    one writer may commit to the table at a time.
+    """
+    keys = bronze_keys(bucket)
+    print(f"Replaying {len(keys)} Bronze files into {delta_store.SILVER_TABLE}")
+    for i, key in enumerate(keys, 1):
+        print(f"\n[{i}/{len(keys)}] {bucket}/{key}")
+        process_bronze_file(bucket, key)
+    return len(keys)
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Bronze -> Silver transformer")
+    parser.add_argument("--replay-bronze", action="store_true",
+                        help="merge every Bronze file into Silver once, then exit (stop the service first)")
+    if parser.parse_args().replay_bronze:
+        replay_bronze()
+        return
+
     connection = pika.BlockingConnection(pika.ConnectionParameters(os.getenv("RABBITMQ_HOST", "localhost")))
     channel = connection.channel()
     channel.queue_declare(queue="bronze_files", durable=True)

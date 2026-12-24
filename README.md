@@ -11,8 +11,9 @@ flowchart LR
     EX -->|file key| Q[[RabbitMQ<br/>bronze_files]]
     Q --> TR[Python transformer]
     BR --> TR
-    TR -->|cleaned Parquet| SI[(Silver bucket)]
-    SI --> DK[DuckDB]
+    TR -->|MERGE per page| SI[(Silver Delta table<br/>crashes_delta<br/>versioned, time travel)]
+    OPS[/One-off, transformer stopped:<br/>--replay-bronze, --maintain/] -.->|migrate, optimize + vacuum| SI
+    SI -->|one snapshot| DK[DuckDB]
     DK -->|write| RUN[(Gold run folder<br/>runs/run_id)]
     RUN --> QC{Quality checks}
     QC -->|pass| PUB[[_current.json<br/>pointer]]
@@ -30,15 +31,15 @@ flowchart LR
     AF -.->|6. train| ML
 ```
 
-Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches.
+Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches, and the manual Silver commands.
 
 - **Extract (Go):** reads the [Traffic Crashes dataset](https://data.cityofchicago.org/resource/85ca-t3if.json) in one of two modes:
   - **`-mode full`:** the initial backfill, the newest 100,000 crashes (10 pages × 10,000).
   - **`-mode incremental` (default):** only records created or amended since the last run, tracked by a watermark.
 
   Each raw page is saved to the `bronze` bucket, and a persistent message with its key is published to the `bronze_files` queue.
-- **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, removes duplicates, and treats 0/0 coordinates as missing. Rows that fail validation (missing ID or date, non-numeric values, impossible values) are moved to a quarantine area with a reason instead of being dropped. It also keeps the source's last-updated time as `source_updated_at`. The result is written as Parquet to `silver`.
-- **Gold (DuckDB, write -> audit -> publish):** reads all Silver Parquet directly over S3 and keeps the most recently updated version of each `crash_record_id`. It writes three tables into a new run folder, `s3://gold/runs/<run_id>/`, which nothing reads yet. The quality checks audit that folder, and only then is it published by updating the pointer `s3://gold/_current.json`, which every reader follows. The three tables:
+- **Transform (Python):** consumes the queue, reads each Bronze file, keeps 22 relevant columns, fixes types, removes duplicates, and treats 0/0 coordinates as missing. Rows that fail validation (missing ID or date, non-numeric values, impossible values) are moved to a quarantine area with a reason instead of being dropped. It also keeps the source's last-updated time as `source_updated_at`. Each page is then MERGEd into one Delta Lake table, `s3://silver/crashes_delta`: new crashes are inserted and amended ones updated in place. See [Silver as a Delta table](#silver-as-a-delta-table).
+- **Gold (DuckDB, write -> audit -> publish):** reads one committed version of the Silver Delta table, which already holds exactly one row per `crash_record_id`. It writes three tables into a new run folder, `s3://gold/runs/<run_id>/`, which nothing reads yet. The quality checks audit that folder, and only then is it published by updating the pointer `s3://gold/_current.json`, which every reader follows. The three tables:
   - `crash_features`: one row per crash with engineered features (`is_weekend`, `is_night`, `has_injury`)
   - `daily_summary`: crashes, injuries and fatalities per day
   - `cause_summary`: crash count and injury rate per primary cause
@@ -56,9 +57,9 @@ Solid arrows show data flow. Dotted arrows show what Airflow triggers or watches
 | Area | Tools |
 |---|---|
 | Languages | Go, Python, SQL |
-| Storage | RustFS (S3-compatible object storage), Parquet |
+| Storage | RustFS (S3-compatible object storage), Delta Lake (delta-rs, no Spark), Parquet |
 | Messaging | RabbitMQ (durable queue, persistent messages, manual acks) |
-| Processing | pandas, DuckDB (httpfs extension) |
+| Processing | pandas, DuckDB (httpfs extension), delta-rs (MERGE, time travel, optimize, vacuum) |
 | ML | scikit-learn (logistic regression, histogram gradient boosting), MLflow (tracking and model registry), joblib |
 | Dashboard | Streamlit, Plotly |
 | Orchestration | Apache Airflow 3 (DockerOperator, sensors) |
@@ -104,7 +105,7 @@ docker compose run --rm extractor   # only records changed since the last run
 Notes:
 - **Wait before building Gold:** the transformer processes files as they arrive. Run `docker compose logs -f transformer` to watch it finish every page, then build Gold.
 - **Resuming a failed backfill:** if a full run fails partway, resume from the failed page, e.g. `docker compose run --rm extractor -mode full -start 4`. A failed incremental run needs no flag, because it simply starts again from the same watermark.
-- **First incremental run:** with no watermark yet, it starts from `-since` (default: 7 days ago), e.g. `-since 2026-11-29`. Records already loaded by the backfill are deduplicated in Gold.
+- **First incremental run:** with no watermark yet, it starts from `-since` (default: 7 days ago), e.g. `-since 2026-11-29`. Records already loaded by the backfill become no-ops in Silver's MERGE.
 
 | Service | URL | Credentials |
 |---|---|---|
@@ -140,6 +141,67 @@ python ml/train.py
 ```
 
 `pytest` doesn't need this: `pyproject.toml` already puts the project root on its path.
+
+## Silver as a Delta table
+
+Silver is one [Delta Lake](https://delta.io/) table, `s3://silver/crashes_delta`, written and read with [delta-rs](https://delta-io.github.io/delta-rs/) (the `deltalake` Python package). It runs directly on RustFS, with no Spark or Databricks. A Delta table is ordinary Parquet files plus a transaction log (`_delta_log/`), and every write is one atomic, numbered commit. The helpers live in `common/delta_store.py`.
+
+**Why Delta here: MERGE replaces the Gold dedupe.** Before, the transformer wrote one Parquet file per page, so a crash that was re-extracted or amended by the city ended up in several files, and every Gold build had to sort all of Silver to keep the newest copy. Now the transformer MERGEs each page on `crash_record_id`:
+- **New crash:** inserted.
+- **Known crash, newer source version** (`source_updated_at` later, or the stored row has none): updated in place.
+- **Known crash, same or older version:** left alone. So a redelivered RabbitMQ message or a replayed page changes nothing, and an old page can never undo an amendment.
+
+Silver therefore always holds one row per crash, and Gold simply reads it. Gold still stops the build if it ever finds a duplicate id, and the `crash_id_unique_not_null` quality check is unchanged.
+
+**Fixed schema:** pandas guesses column types per page, so a text column that is empty in one page arrives as `float64`. Delta locks in the first types it sees, and the next page with `STOP SIGN` would then fail. Every page is therefore cast to one fixed schema first: text as string, numbers as float64, `crash_date` as a timestamp without time zone, `source_updated_at` in UTC.
+
+**Wrong schema is rejected, not written:** a page missing `crash_record_id`, `crash_date` or `source_updated_at`, with a null id, or with a value that can't be cast, raises an error before anything is committed. The transformer then quarantines the whole page with a reason such as `page rejected: page is missing required column(s): crash_date`, and the table stays at its previous version.
+
+**History and time travel:** every commit is kept, so any earlier version can be read back:
+
+```bash
+docker compose run --rm transformer python -m common.delta_store --history                  # version, time, operation, rows inserted/updated
+docker compose run --rm transformer python -m common.delta_store --version 5                # the table as of version 5
+docker compose run --rm transformer python -m common.delta_store --version 5 --crash-id ID  # one crash as it was then
+```
+
+The Gold build prints which Silver version it read, and `build_gold.create_crashes_table(con, version=N)` rebuilds Gold from any earlier version.
+
+**Maintenance:** each MERGE rewrites a few small files, so files accumulate:
+
+```bash
+docker compose run --rm transformer python -m common.delta_store --maintain
+```
+
+- **Optimize (compaction):** rewrites the small files into fewer large ones. The rows don't change; it's a new commit.
+- **Vacuum:** deletes files that no version from the last 7 days still uses. Time travel works only within that window, so the command refuses a retention below 7 days (`--retention-hours`, default and minimum 168).
+
+**One writer at a time:** S3 has no atomic "rename if absent", which Delta commits normally rely on, so the table is opened with `AWS_S3_ALLOW_UNSAFE_RENAME`. That is safe only while one process writes at a time. The transformer service is that writer, so **stop it (or wait until the queue is empty) before running `--maintain` or `--replay-bronze`**, and start it again afterwards. Readers (Gold, `--history`, `--version`) are always safe.
+
+### Migrating from the old Silver Parquet files
+
+Silver used to be one Parquet file per page under `s3://silver/crashes/`. The Delta table lives in a new folder, `s3://silver/crashes_delta/`, so the old files are never touched. Build it once from Bronze, which still holds every raw page:
+
+```bash
+docker compose stop transformer                                                     # one writer at a time
+docker compose run --rm transformer python transformer/consumer.py --replay-bronze  # every Bronze page -> clean -> MERGE
+docker compose start transformer
+```
+
+The replay uses the same cleaning, quarantine and MERGE code as the live transformer, and is safe to run again: already-loaded rows are no-ops. Until it has run, `build_gold` stops with a message saying the Silver Delta table doesn't exist. After you've checked that a Gold run built from the Delta table passes its checks, the old `s3://silver/crashes/` files are no longer read by anything and can be deleted.
+
+**Measured on the local stack** (December 24, 2026: 19 existing Bronze pages plus a one-page backfill, `-mode full -start 10`):
+
+| | Old Silver Parquet | Silver Delta table |
+|---|---|---|
+| Files | 17 | 1 (after MERGE rewrites) |
+| Rows | 132,395 | 108,834 |
+| Duplicate `crash_record_id` rows | 23,561 | 0 |
+
+- **Updated in place:** 32,146 rows over 19 versions (1 WRITE + 18 MERGE). 13,000 happened while the early pages were merged: those Bronze pages predate the extractor requesting `:updated_at`, so their rows have no `source_updated_at` and are always replaced by a later copy. The other 19,146 happened while the timestamped pages were merged. Each of those either brought a newer source version or replaced a row stored without a timestamp.
+- **Redelivery is a no-op:** the backfill page was also still queued in RabbitMQ. When the transformer consumed it after the replay, the MERGE reported 0 inserted, 0 updated, 10,000 unchanged, and committed no new version.
+- **Same answer as the old dedupe:** Gold built from Silver version 18 has 108,834 rows, exactly the row count of the previously published run built from Parquet with the old dedupe. All 7 quality checks passed and the run was published.
+- **Time travel:** `--version 13` returns the table before any timestamped page (100,000 crashes), and `--version 18` returns all 108,834.
 
 ## Experiment tracking (MLflow)
 
@@ -253,12 +315,14 @@ The transformer doesn't silently drop invalid rows. Rows with a missing ID, date
 
 ### Tests
 
-There are 85 Python tests and 6 Go tests. They need no Docker, network or API access. The pipeline logic lives in small pure functions, the code that talks to S3 and RabbitMQ only runs from each script's `main()`, and the MLflow tests use a throwaway SQLite store per test.
+There are 110 Python tests and 6 Go tests. They need no Docker, network or API access. The pipeline logic lives in small pure functions, the code that talks to S3 and RabbitMQ only runs from each script's `main()`, the Delta tests use a local folder per test, and the MLflow tests use a throwaway SQLite store per test.
 
 | Suite | Covers |
 |---|---|
 | `tests/test_transformer.py` | Type conversion, dedupe, 0/0 coordinates, quarantine reasons |
-| `tests/test_gold_dedupe.py` | Newest `source_updated_at` wins, legacy files without the column, one row per crash (on local Parquet files with an in-memory DuckDB) |
+| `tests/test_delta_store.py` | Silver Delta table: first page creates it; an amended crash is updated in place and a new one inserted; an older version never overwrites a newer one; replaying a page adds no duplicates; an empty text column doesn't lock the wrong type; time travel; history; optimize and vacuum keep time travel; short retention refused; wrong-schema pages rejected without a commit |
+| `tests/test_consumer_handler.py` | The transformer's message handler with a fake S3: pages MERGE into Silver, quarantine unchanged, a wrong-schema page quarantined whole, `--replay-bronze` safe to repeat |
+| `tests/test_build_gold.py` | Gold reads one Silver snapshot (current or earlier version), duplicate ids stop the build |
 | `tests/test_quality_checks.py` | A passing and a failing fixture for every quality check |
 | `tests/test_gold_wap.py` | Write -> audit -> publish with an in-memory fake S3: publish refuses unaudited runs, the pointer round-trips, a failed audit leaves the pointer unchanged, retention, rollback and its back/forward message, row count compared with the published run |
 | `tests/test_model_registry.py` | Validation gate (promote, reject, no current model, exact-threshold boundary) and version retention |
@@ -323,8 +387,9 @@ From the Gold tables (100,000 crashes, January to November 2026):
 
 ## Design decisions
 
-- **Message queue between extract and transform:** the services are decoupled, so either can be restarted or scaled independently. The queue is durable and messages are persistent. The transformer acknowledges a message only after its Silver file is written, so a crash mid-processing leads to redelivery instead of data loss. Any resulting duplicates are removed in Gold.
-- **Medallion architecture:** raw API responses are kept untouched in Bronze, so Silver can be regenerated with new cleaning rules without calling the API again. Gold is rebuilt from all of Silver on every run.
+- **Message queue between extract and transform:** the services are decoupled, so either can be restarted or scaled independently. The queue is durable and messages are persistent. The transformer acknowledges a message only after its page is committed to Silver, so a crash mid-processing leads to redelivery instead of data loss. MERGE makes the redelivery a no-op.
+- **Medallion architecture:** raw API responses are kept untouched in Bronze, so Silver can be regenerated with new cleaning rules without calling the API again (`--replay-bronze`). Gold is rebuilt from one Silver snapshot on every run.
+- **Delta Lake for Silver, without Spark:** MERGE gives one row per crash at write time instead of a dedupe at every Gold build, and each page is an atomic commit, so readers never see half a page. delta-rs runs in the same Python image on S3-compatible storage. Gold reads the table through delta-rs into DuckDB rather than DuckDB's own delta extension: both work against RustFS, but this way reader and writer share one set of storage settings and nothing is downloaded at runtime.
 - **Write -> audit -> publish for Gold:**
   - **Why:** an earlier version wrote Gold in place, so the dashboard could show a build before its checks ran, and a reader could mix tables from two builds.
   - **How it works now:** each build goes to its own run folder (`s3://gold/runs/<run_id>/`) and is audited there. A passing audit writes `checks_passed.json`, and the run becomes visible only when `publish_gold` rewrites the one-object pointer `s3://gold/_current.json`. Run folders are never changed once they could be published: rebuilding a run removes its audit marker, and the published run can't be rebuilt.
@@ -334,8 +399,8 @@ From the Gold tables (100,000 crashes, January to November 2026):
   - **The watermark:** after each successful incremental run, the extractor saves the newest `:updated_at` it saw to `s3://bronze/_state/crashes_watermark.json`. The next run asks the API only for records updated after that point.
   - **Why `:updated_at`:** it is Socrata's last-modified time. Crash reports are amended after the fact (for example, an injury added days later), which changes `:updated_at` but not `crash_date`, so a `crash_date` watermark would miss those corrections.
   - **Safe to re-run:** the watermark moves only after every page has been saved and published, so a failed run is retried from the same point. Re-running with nothing new publishes nothing.
-  - **Lookback window:** each run re-reads the 10 minutes before the watermark (configurable with `-lookback`). This catches records that only become visible in the API after a run has passed their timestamp, for example the tail of a large batch still being written. Re-read rows are published only alongside genuinely new ones, and Gold's dedupe turns them into no-ops.
-  - **Versions in Gold:** Gold keeps the version with the latest `source_updated_at`, so an amended crash replaces its old row instead of being counted twice.
+  - **Lookback window:** each run re-reads the 10 minutes before the watermark (configurable with `-lookback`). This catches records that only become visible in the API after a run has passed their timestamp, for example the tail of a large batch still being written. Re-read rows are published only alongside genuinely new ones, and Silver's MERGE turns them into no-ops.
+  - **Versions in Silver:** MERGE keeps the version with the latest `source_updated_at`, so an amended crash replaces its old row instead of being counted twice.
 - **Model registry with a validation gate:**
   - **Versioning:** every training run is a registered MLflow model version, with its params, metrics and lineage, so any model can be traced or rolled back. The files are also kept under `s3://models/injury_model/versions/<UTC timestamp>/` (newest 30).
   - **The gate:** a version gets the `champion` alias only if its ROC AUC is at least 0.78 and no more than 0.01 below the current champion.
@@ -361,12 +426,13 @@ Chicago-Crash-Pipeline/
 │   ├── main_test.go          # Go unit tests
 │   └── Dockerfile            # multi-stage build
 ├── transformer/
-│   └── consumer.py           # RabbitMQ consumer: Bronze -> Silver (+ quarantine)
+│   └── consumer.py           # RabbitMQ consumer: Bronze -> MERGE into Silver (+ quarantine, --replay-bronze)
 ├── common/
+│   ├── delta_store.py        # Silver Delta table: schema, MERGE, time travel, history, maintenance
 │   ├── gold_store.py         # shared Gold pointer, audit marker, runs and retention helpers
 │   └── model_store.py        # MLflow tracking, registry aliases, rollback
 ├── gold/
-│   ├── build_gold.py         # write: DuckDB Silver -> a new Gold run folder
+│   ├── build_gold.py         # write: Silver Delta snapshot -> DuckDB -> a new Gold run folder
 │   └── publish_gold.py       # publish, rollback, list runs
 ├── quality/
 │   └── check_gold.py         # data quality checks on Gold
@@ -389,4 +455,4 @@ Chicago-Crash-Pipeline/
 ## Possible next steps
 
 - **More data:** join the related People and Vehicles datasets for richer features (age, safety equipment, vehicle type).
-- **Bronze replay:** add a script that re-publishes Bronze keys to rebuild Silver.
+- **Scheduled maintenance:** run `--maintain` from the DAG right after `wait_for_transformer`, when the queue is empty and nothing else writes.
