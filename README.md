@@ -1,6 +1,6 @@
 # Chicago Crash Pipeline
 
-An end-to-end data pipeline that ingests 100,000 Chicago traffic crash records into a Bronze/Silver/Gold medallion architecture, serves them in a Streamlit dashboard, and trains a model to predict which crashes involve injuries.
+An end-to-end data pipeline where Go and Python microservices, connected by RabbitMQ, load 100,000 Chicago traffic crash records into a Bronze/Silver/Gold medallion architecture, serves them in a Streamlit dashboard, and trains a model to predict which crashes involve injuries.
 
 ## Architecture
 
